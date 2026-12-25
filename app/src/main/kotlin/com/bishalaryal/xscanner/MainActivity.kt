@@ -29,18 +29,25 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.1.3"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.1.4"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
-    private val BG = Color.parseColor("#F6F7FB")
-    private val CARD = Color.WHITE
-    private val BORDER = Color.parseColor("#E6E9F2")
-    private val INK = Color.parseColor("#1C2430")
-    private val MUTED = Color.parseColor("#667085")
-    private val TEAL = Color.parseColor("#0E7C86")
-    private val TEAL_SOFT = Color.parseColor("#E0F2F3")
-    private val AMBER = Color.parseColor("#B7791F")
-    private val RED = Color.parseColor("#B42318")
+    private var themeMode = "System" // System | Light | Dark, persisted
+    private val dark: Boolean get() = when (themeMode) {
+        "Dark" -> true; "Light" -> false
+        else -> (resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
+    private val BG get() = Color.parseColor(if (dark) "#101418" else "#F6F7FB")
+    private val CARD get() = Color.parseColor(if (dark) "#1B2129" else "#FFFFFF")
+    private val BORDER get() = Color.parseColor(if (dark) "#2E3742" else "#E6E9F2")
+    private val INK get() = Color.parseColor(if (dark) "#EEF2F6" else "#1C2430")
+    private val MUTED get() = Color.parseColor(if (dark) "#A7B3C0" else "#667085")
+    private val TEAL get() = Color.parseColor(if (dark) "#2AA7B4" else "#0E7C86")
+    private val TEAL_SOFT get() = Color.parseColor(if (dark) "#173A3F" else "#E0F2F3")
+    private val AMBER get() = Color.parseColor(if (dark) "#E3B341" else "#B7791F")
+    private val RED get() = Color.parseColor(if (dark) "#FF8A80" else "#B42318")
 
     private enum class Screen { HOME, SCANNER, EDIT, HISTORY, SETTINGS }
     private var screen = Screen.HOME
@@ -72,6 +79,8 @@ class MainActivity : Activity() {
     private var pages = mutableListOf<PageItem>()
     private var selected = 0
     private var updateChecked = false
+    private var updateTag = ""; private var updateUrl = ""; private var updateNotes = ""
+    private var updateDismissed = false
     private var advancedOpen = false
     private var lastScanFailed = false
     private var statusInset = 0   // status-bar height px, from WindowInsets
@@ -156,7 +165,7 @@ class MainActivity : Activity() {
                 text = opt; textSize = 13f; gravity = Gravity.CENTER
                 setTextColor(if (sel) Color.WHITE else INK)
                 if (sel) setTypeface(typeface, Typeface.BOLD)
-                background = roundBg(if (sel) TEAL else Color.WHITE, 18, if (sel) null else BORDER)
+                background = roundBg(if (sel) TEAL else CARD, 18, if (sel) null else BORDER)
                 setPadding(dp(14), dp(8), dp(14), dp(8)); minHeight = dp(36)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -180,7 +189,7 @@ class MainActivity : Activity() {
         wrap.addView(tv(label, 12f, MUTED, true))
         val et = EditText(this).apply {
             setText(value); this.hint = hint; textSize = 15f; setTextColor(INK)
-            background = roundBg(Color.WHITE, 12, BORDER)
+            background = roundBg(CARD, 12, BORDER)
             setPadding(dp(12), dp(10), dp(12), dp(10)); minHeight = dp(48)
             if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
             layoutParams = LinearLayout.LayoutParams(
@@ -239,7 +248,7 @@ class MainActivity : Activity() {
         return TextView(this).apply {
             text = b; textSize = 13f
             setTextColor(if (bannerError) RED else TEAL)
-            background = roundBg(if (bannerError) Color.parseColor("#FEF3F2") else TEAL_SOFT, 14)
+            background = roundBg(if (bannerError) Color.parseColor(if (dark) "#3A1D1A" else "#FEF3F2") else TEAL_SOFT, 14)
             setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -269,6 +278,7 @@ class MainActivity : Activity() {
         }
         col.addView(header())
         bannerView()?.let { col.addView(it) }
+        if (updateTag.isNotEmpty() && !updateDismissed) col.addView(updateCard())
         if (busy) col.addView(card().apply {
             addView(ProgressBar(this@MainActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { gravity = Gravity.CENTER_HORIZONTAL }
@@ -314,10 +324,24 @@ class MainActivity : Activity() {
         col.alpha = 0f; col.translationY = dp(12).toFloat()
         col.animate().alpha(1f).translationY(0f).setDuration(260).start()
     }
+    private fun updateCard(): View = card().apply {
+        addView(tv("Update available: v$updateTag", 15f, INK, true))
+        addView(tv("You have v$VERSION. What's new:", 12f, MUTED))
+        val notes = updateNotes.lineSequence()
+            .map { it.trim().trimStart('#', '-', '*', ' ') }.filter { it.isNotEmpty() }
+            .joinToString("\n") { "• $it" }.ifBlank { "• Bug fixes and improvements" }
+        addView(ScrollView(this@MainActivity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(110))
+            addView(tv(notes, 13f, MUTED))
+        })
+        addView(btn("Download & install update") { downloadUpdate(updateUrl) })
+        addView(btn("Later", false) { updateDismissed = true; render() })
+    }
     private fun bottomNav(): View {
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = roundBg(Color.WHITE, 32, BORDER)
+            background = roundBg(CARD, 32, BORDER)
             elevation = dp(8).toFloat()
             setPadding(dp(8), dp(6), dp(8), dp(6))
             minimumHeight = dp(64)
@@ -374,6 +398,7 @@ class MainActivity : Activity() {
         endpoint?.let { e.putString("host", it.host).putInt("port", it.port)
             .putString("scheme", it.scheme).putString("path", it.path)
             .putString("name", it.name).putBoolean("selfSigned", it.allowSelfSigned) }
+        e.putString("theme", themeMode)
         e.putString("source", choice.source).putInt("dpi", choice.dpi)
             .putString("color", choice.colorMode).putString("format", choice.format)
             .putString("page", choice.pageName).putInt("w", choice.width300)
@@ -386,6 +411,7 @@ class MainActivity : Activity() {
                 pr.getInt("port", 443), pr.getString("scheme", "https") ?: "https",
                 pr.getString("path", "/eSCL") ?: "/eSCL", pr.getBoolean("selfSigned", true))
         }
+        themeMode = pr.getString("theme", "System") ?: "System"
         choice.source = pr.getString("source", "Flatbed") ?: "Flatbed"
         choice.dpi = pr.getInt("dpi", 300); choice.colorMode = pr.getString("color", "RGB24") ?: "RGB24"
         choice.format = pr.getString("format", "image/jpeg") ?: "image/jpeg"
@@ -462,7 +488,7 @@ class MainActivity : Activity() {
                 val sel = choice.source == src
                 val opt = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                    background = roundBg(if (sel) TEAL else Color.WHITE, 18, if (sel) null else BORDER)
+                    background = roundBg(if (sel) TEAL else CARD, 18, if (sel) null else BORDER)
                     setPadding(dp(10), dp(14), dp(10), dp(14)); minimumHeight = dp(88)
                     layoutParams = LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -543,7 +569,7 @@ class MainActivity : Activity() {
             discovered.forEach { ep ->
                 val row = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = roundBg(Color.WHITE, 14, BORDER)
+                    background = roundBg(CARD, 14, BORDER)
                     setPadding(dp(14), dp(12), dp(14), dp(12))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -834,7 +860,7 @@ class MainActivity : Activity() {
         pages.forEachIndexed { i, p ->
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                background = roundBg(Color.WHITE, 14, if (i == selected) TEAL else BORDER)
+                background = roundBg(CARD, 14, if (i == selected) TEAL else BORDER)
                 setPadding(dp(6), dp(6), dp(6), dp(6))
                 layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.WRAP_CONTENT)
                     .apply { rightMargin = dp(8) }
@@ -857,7 +883,7 @@ class MainActivity : Activity() {
             addView(ImageView(this@MainActivity).apply {
                 if (bmp != null) setImageBitmap(bmp)
                 adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
-                background = roundBg(Color.parseColor("#EEF1F6"), 14)
+                background = roundBg(TEAL_SOFT, 14)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(380))
             })
@@ -1021,6 +1047,42 @@ class MainActivity : Activity() {
     private fun settingsScreen(col: LinearLayout) {
         setupCards(col)
         col.addView(card().apply {
+            addView(tv("Theme", 15f, INK, true))
+            val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            listOf("System", "Light", "Dark").forEach { mode ->
+                row.addView(Button(this@MainActivity).apply {
+                    text = mode; textSize = 14f; isAllCaps = false; stateListAnimator = null
+                    setTextColor(if (themeMode == mode) Color.WHITE else INK)
+                    background = roundBg(if (themeMode == mode) TEAL else CARD, 18,
+                        if (themeMode == mode) null else BORDER)
+                    minHeight = dp(44)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
+                    setOnClickListener { themeMode = mode; render() }
+                })
+            }
+            addView(row)
+        })
+        col.addView(card().apply {
+            addView(tv("Scanner diagnostic", 15f, INK, true))
+            addView(tv("If scanning fails, copy or share this log. It contains the scanner " +
+                "capabilities, exact scan request XML and scanner reply. It may contain your " +
+                "scanner IP and serial number — share only with someone you trust.", 13f, MUTED))
+            addView(btn("Copy diagnostic log", false) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Xscanner diagnostic", Diag.text()))
+                toast("Diagnostic log copied")
+            })
+            addView(btn("Share diagnostic log", false) {
+                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Xscanner diagnostic log")
+                    putExtra(Intent.EXTRA_TEXT, Diag.text())
+                }, "Share diagnostic log"))
+            })
+            addView(btn("Clear diagnostic log", false) { Diag.clear(); toast("Diagnostic log cleared") })
+        })
+        col.addView(card().apply {
             addView(tv("App", 15f, INK, true))
             addView(tv("Xscanner For Mobile v$VERSION", 13f, MUTED))
             addView(tv("Updates are checked on open from GitHub Releases. No account, no server, " +
@@ -1064,6 +1126,7 @@ class MainActivity : Activity() {
                 }
                 val json = JSONObject(conn.inputStream.readBytes().toString(Charsets.UTF_8))
                 val tag = json.optString("tag_name").removePrefix("v")
+                val notes = json.optString("body")
                 var apkUrl = ""
                 val assets = json.optJSONArray("assets")
                 if (assets != null) for (i in 0 until assets.length()) {
@@ -1072,11 +1135,8 @@ class MainActivity : Activity() {
                 }
                 runOnUiThread {
                     if (tag.isNotEmpty() && isNewer(tag, VERSION) && apkUrl.isNotEmpty()) {
-                        AlertDialog.Builder(this)
-                            .setTitle("Update available: v$tag")
-                            .setMessage("You have v$VERSION. Download and install the new version?")
-                            .setPositiveButton("Download") { _, _ -> downloadUpdate(apkUrl) }
-                            .setNegativeButton("Later", null).show()
+                        updateTag = tag; updateUrl = apkUrl; updateNotes = notes
+                        updateDismissed = false; render()
                     } else if (manual) toast("You are on the latest version (v$VERSION).")
                 }
             } catch (_: Exception) {

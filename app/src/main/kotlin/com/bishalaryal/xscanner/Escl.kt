@@ -46,7 +46,9 @@ data class Caps(
     val platenResolutions: MutableList<Int> = mutableListOf(),
     val adfResolutions: MutableList<Int> = mutableListOf(),
     var maxWidth300: Int = 0,   // 1/300 inch units, as eSCL reports
-    var maxHeight300: Int = 0
+    var maxHeight300: Int = 0,
+    var version: String = "2.0",
+    var rawXml: String = ""
 ) {
     fun sources(): List<String> {
         val s = mutableListOf<String>()
@@ -110,6 +112,13 @@ data class ScanChoice(
 
 class EsclException(message: String) : Exception(message)
 
+object Diag {
+    private val sb = StringBuilder()
+    @Synchronized fun clear() { sb.setLength(0) }
+    @Synchronized fun add(t: String) { sb.append(t).append("\n"); if (sb.length > 60000) sb.delete(0, sb.length - 60000) }
+    @Synchronized fun text(): String = if (sb.isEmpty()) "No diagnostic yet. Connect a scanner and try a scan, then return here." else sb.toString()
+}
+
 object Escl {
     @Volatile var cancelRequested = false
 
@@ -159,19 +168,23 @@ object Escl {
         try {
             val conn = open(ep, ep.base() + suffix, "GET")
             val code = conn.responseCode
+            Diag.add("GET ${ep.base()}$suffix -> HTTP $code")
             if (code !in 200..299) throw httpError(code, "GET $suffix")
-            return conn.inputStream.readBytes().toString(Charsets.UTF_8)
+            val body = conn.inputStream.readBytes().toString(Charsets.UTF_8)
+            if (suffix.contains("Capabilities")) Diag.add("--- ScannerCapabilities XML ---\n$body\n--- end capabilities ---")
+            return body
         } catch (e: Exception) { throw friendly(e, ep) }
     }
 
     fun capabilities(ep: ScannerEndpoint): Caps {
         val xml = getXml(ep, "/ScannerCapabilities")
-        val caps = Caps()
+        val caps = Caps(); caps.rawXml = xml
         var section = ""
         parse(xml) { tag, text ->
             when (tag) {
                 "PlatenInputCaps" -> section = "Platen"
                 "AdfSimplexInputCaps", "AdfDuplexInputCaps" -> section = "Adf"
+                "Version" -> if (text.isNotEmpty() && caps.version == "2.0") caps.version = text
                 "MakeAndModel" -> caps.makeModel = text
                 "SerialNumber" -> caps.serial = text
                 "Platen" -> caps.hasPlaten = true
@@ -234,88 +247,128 @@ object Escl {
         }
     }
 
-    fun scanSettingsXml(c: ScanChoice, caps: Caps? = null, minimal: Boolean = false): String {
-        val input = if (c.source == "ADF") "Adf" else "Platen"
-        // HP-strict: schema element order, DocumentFormatExt only (no duplicate
-        // pwg:DocumentFormat), no Intent/Brightness/Contrast/CCD, Duplex only
-        // when actually requested. Region is in 1/300 inch, clamped to caps.
-        val dpi = if (minimal) (caps?.clampDpi(c.source, 300) ?: 300)
-                  else (caps?.clampDpi(c.source, c.dpi) ?: c.dpi)
-        val format = if (minimal) "image/jpeg" else c.format
-        val color = if (minimal) {
+    // Primary XML follows HP M277DW working example + Chromium eSCL test:
+    // pwg:InputSource Platen/Feeder (NOT scan:InputSource Adf), region MUST
+    // carry pwg:ContentRegionUnits escl:ThreeHundredthsOfInches (was missing
+    // -> likely HP HTTP 400), region order Height/Units/Width/X/Y.
+    fun scanSettingsXml(c: ScanChoice, caps: Caps? = null, variant: Int = 0): String {
+        val pwgInput = if (c.source == "ADF") "Feeder" else "Platen"
+        val scanInput = if (c.source == "ADF") "Adf" else "Platen"
+        val dpi = caps?.clampDpi(c.source, if (variant == 0) c.dpi else 300) ?: if (variant == 0) c.dpi else 300
+        val color = if (variant == 0) c.colorMode else
             if (caps == null || caps.colorModes.contains("RGB24")) "RGB24" else caps.colorModes.first()
-        } else c.colorMode
-        var w = if (minimal) 2480 else c.width300
-        var h = if (minimal) 3508 else c.height300
+        var w = if (variant == 0) c.width300 else 2480
+        var h = if (variant == 0) c.height300 else 3508
         if (caps != null) {
             if (caps.maxWidth300 > 0) w = minOf(w, caps.maxWidth300)
             if (caps.maxHeight300 > 0) h = minOf(h, caps.maxHeight300)
         }
-        val duplex = if (!minimal && c.duplex && c.source == "ADF")
-            "\n  <scan:Duplex>true</scan:Duplex>" else ""
-        return """<?xml version="1.0" encoding="UTF-8"?>
+        val ver = if (variant == 3) "2.0" else (caps?.version?.ifBlank { "2.0" } ?: "2.0")
+        val head = """<?xml version="1.0" encoding="UTF-8"?>
 <scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
-  <pwg:Version>2.0</pwg:Version>
-  <pwg:ScanRegions>
-    <pwg:ScanRegion>
+  <pwg:Version>$ver</pwg:Version>"""
+        val regionHp = """
+  <pwg:ScanRegions><pwg:ScanRegion>
       <pwg:Height>$h</pwg:Height>
+      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
       <pwg:Width>$w</pwg:Width>
-      <pwg:XOffset>0</pwg:XOffset>
-      <pwg:YOffset>0</pwg:YOffset>
-    </pwg:ScanRegion>
-  </pwg:ScanRegions>
-  <scan:DocumentFormatExt>$format</scan:DocumentFormatExt>
-  <scan:InputSource>$input</scan:InputSource>
-  <scan:XResolution>$dpi</scan:XResolution>
-  <scan:YResolution>$dpi</scan:YResolution>
+      <pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset>
+  </pwg:ScanRegion></pwg:ScanRegions>"""
+        val regionUnitsFirst = """
+  <pwg:ScanRegions><pwg:ScanRegion>
+      <pwg:ContentRegionUnits>escl:ThreeHundredthsOfInches</pwg:ContentRegionUnits>
+      <pwg:XOffset>0</pwg:XOffset><pwg:YOffset>0</pwg:YOffset>
+      <pwg:Width>$w</pwg:Width><pwg:Height>$h</pwg:Height>
+  </pwg:ScanRegion></pwg:ScanRegions>"""
+        val duplex = if (variant == 0 && c.duplex && c.source == "ADF")
+            "\n  <scan:Duplex>true</scan:Duplex>" else ""
+        return when (variant) {
+            1 -> head + """
+  <scan:Intent>Document</scan:Intent>
+  <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
+  <pwg:InputSource>$pwgInput</pwg:InputSource>
+  <scan:ColorMode>$color</scan:ColorMode>
+  <scan:XResolution>$dpi</scan:XResolution><scan:YResolution>$dpi</scan:YResolution>
+</scan:ScanSettings>""" // minimal, no region
+            2 -> head + """
+  <scan:Intent>TextAndGraphic</scan:Intent>""" + regionUnitsFirst + """
+  <scan:DocumentFormatExt>image/jpeg</scan:DocumentFormatExt>
+  <scan:InputSource>$scanInput</scan:InputSource>
+  <scan:XResolution>$dpi</scan:XResolution><scan:YResolution>$dpi</scan:YResolution>
+  <scan:ColorMode>$color</scan:ColorMode>
+</scan:ScanSettings>"""
+            3 -> head + regionHp + """
+  <pwg:InputSource>$pwgInput</pwg:InputSource>
+  <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>
+  <scan:ColorMode>$color</scan:ColorMode>
+  <scan:XResolution>$dpi</scan:XResolution><scan:YResolution>$dpi</scan:YResolution>
+</scan:ScanSettings>"""
+            4 -> head + """
+  <scan:DocumentFormatExt>application/pdf</scan:DocumentFormatExt>
+  <pwg:InputSource>$pwgInput</pwg:InputSource>
+  <scan:ColorMode>$color</scan:ColorMode>
+  <scan:XResolution>$dpi</scan:XResolution><scan:YResolution>$dpi</scan:YResolution>
+</scan:ScanSettings>""" // PDF minimal
+            5 -> head + regionHp + """
+  <pwg:InputSource>$pwgInput</pwg:InputSource>
+  <scan:ColorMode>$color</scan:ColorMode>
+</scan:ScanSettings>""" // HP M277 minimal
+            else -> head + regionHp + """
+  <scan:DocumentFormatExt>${c.format}</scan:DocumentFormatExt>
+  <pwg:InputSource>$pwgInput</pwg:InputSource>
+  <scan:XResolution>$dpi</scan:XResolution><scan:YResolution>$dpi</scan:YResolution>
   <scan:ColorMode>$color</scan:ColorMode>$duplex
 </scan:ScanSettings>"""
+        }
     }
 
-    private fun postJob(ep: ScannerEndpoint, xml: String): Triple<Int, String?, String> {
-        val conn = open(ep, ep.base() + "/ScanJobs", "POST")
+    private data class JobResult(val code: Int, val loc: String?, val body: String)
+    private fun postJob(ep: ScannerEndpoint, xml: String, variant: Int): JobResult {
+        val url = ep.base() + "/ScanJobs"
+        val conn = open(ep, url, "POST")
         conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "text/xml; charset=utf-8")
+        conn.setRequestProperty("Content-Type",
+            if (variant == 1) "application/xml; charset=utf-8" else "text/xml; charset=utf-8")
+        Diag.add("=== POST $url variant $variant ===")
+        Diag.add(xml)
         conn.outputStream.use { it.write(xml.toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
         val loc = conn.getHeaderField("Location")
+        val headers = conn.headerFields.entries.joinToString("\n") { "${it.key}: ${it.value.joinToString(",")}" }
         val body = try {
             (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.readBytes()?.toString(Charsets.UTF_8)?.take(600) ?: ""
+                ?.readBytes()?.toString(Charsets.UTF_8)?.take(2000) ?: ""
         } catch (_: Exception) { "" }
-        return Triple(code, loc, body)
+        Diag.add("-> HTTP $code Location=$loc\n$headers\nBody: ${body.ifBlank { "(empty)" }}")
+        return JobResult(code, loc, body)
     }
 
-    /**
-     * POST ScanJobs, then download pages via NextDocument until 404 (done).
-     * onPage receives raw page bytes + content type. Runs on caller thread.
-     */
     fun scan(ep: ScannerEndpoint, choice: ScanChoice, caps: Caps? = null,
              onProgress: (String) -> Unit,
              onPage: (ByteArray, String) -> Unit): Int {
         cancelRequested = false
+        Diag.add("Scan start source=${choice.source} dpi=${choice.dpi} color=${choice.colorMode} format=${choice.format} page=${choice.pageName} capsVersion=${caps?.version} model=${caps?.makeModel}")
         val jobUrl: String
         try {
-            var (code, loc, body) = postJob(ep, scanSettingsXml(choice, caps))
-            if (code == 400) {
-                // HP firmware often 400s on any non-minimal field: retry once
-                // with the simplest valid job (300dpi/color/JPEG/A4, same source).
-                val firstBody = body
-                val retry = postJob(ep, scanSettingsXml(choice, caps, minimal = true))
-                code = retry.first; loc = retry.second; body = retry.third
-                if (code !in 200..299) throw EsclException(
-                    "Start scan failed (HTTP $code) even with simple settings. " +
-                    "Scanner said: ${body.ifBlank { firstBody }.ifBlank { "(no detail)" }}")
-            } else if (code !in 200..299) {
-                throw EsclException("Start scan failed (HTTP $code)." +
-                    if (body.isNotBlank()) " Scanner said: $body" else "")
+            var result: JobResult? = null
+            for (variant in 0..5) {
+                if (variant > 0) onProgress("Scanner rejected settings, trying variant $variant…")
+                result = postJob(ep, scanSettingsXml(choice, caps, variant), variant)
+                if (result.code in 200..299) break
+                if (result.code != 400) break // busy/auth/etc: variants won't help
             }
-            val location = loc ?: throw EsclException(
-                "Scanner accepted the job but gave no job address. This model may use a different eSCL variant.")
+            val r = result!!
+            if (r.code !in 200..299) throw EsclException(
+                "Start scan failed (HTTP ${r.code}) after trying 6 setting variants. " +
+                "Scanner said: ${r.body.ifBlank { "(no detail)" }} " +
+                "Open Settings > Scanner diagnostic and share the log.")
+            val location = r.loc ?: throw EsclException(
+                "Scanner accepted the job but gave no job address. Share Settings > Scanner diagnostic log.")
             jobUrl = if (location.startsWith("http")) location
                      else "${ep.scheme}://${ep.host}:${ep.port}" +
                           if (location.startsWith("/")) location else "/$location"
-        } catch (e: Exception) { throw friendly(e, ep) }
+            Diag.add("Job URL: $jobUrl")
+        } catch (e: Exception) { Diag.add("Scan error: ${e.message}"); throw friendly(e, ep) }
 
         var pages = 0
         val deadline = System.currentTimeMillis() + 10 * 60 * 1000
