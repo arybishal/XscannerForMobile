@@ -35,7 +35,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.1.9"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.2.0"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -81,6 +81,11 @@ class MainActivity : Activity() {
     private var caps: Caps? = null
     private var status: ScannerStatusInfo? = null
     private val choice = ScanChoice()
+    // True once the user has a previous source/settings selection to reuse
+    // exactly (Pages "+" must never make him reselect). Migrated from the
+    // pre-v0.2.0 persisted "source" key so upgrading keeps his last choice.
+    private var choiceSaved = false
+    private var adfDialogShowing = false
     private var banner: String? = null
     private var bannerError = false
     private var busy = false
@@ -551,6 +556,7 @@ class MainActivity : Activity() {
         }
         e.putString("savedScanners", arr.toString())
         e.putString("theme", themeMode)
+        e.putBoolean("hasChoice", choiceSaved)
         e.putString("source", choice.source).putInt("dpi", choice.dpi)
             .putString("color", choice.colorMode).putString("format", choice.format)
             .putString("page", choice.pageName).putInt("w", choice.width300)
@@ -585,6 +591,7 @@ class MainActivity : Activity() {
         }
         savedScanners.sortByDescending { it.lastUsed }
         themeMode = pr.getString("theme", "System") ?: "System"
+        choiceSaved = pr.getBoolean("hasChoice", false) || pr.contains("source")
         choice.source = pr.getString("source", "Flatbed") ?: "Flatbed"
         choice.dpi = pr.getInt("dpi", 300); choice.colorMode = pr.getString("color", "RGB24") ?: "RGB24"
         choice.format = pr.getString("format", "image/jpeg") ?: "image/jpeg"
@@ -592,6 +599,10 @@ class MainActivity : Activity() {
         choice.width300 = pr.getInt("w", 2480); choice.height300 = pr.getInt("h", 3508)
         choice.duplex = pr.getBoolean("duplex", false)
     }
+
+    // Remember the exact source/settings the moment they are chosen or used,
+    // so Pages "+" (and an app restart) reuses them with no reselection.
+    private fun persistChoice() { choiceSaved = true; saveSaved() }
 
     // ---------- Saved scanners ----------
     private fun rememberScanner(ep: ScannerEndpoint, statusText: String = "") {
@@ -752,7 +763,7 @@ class MainActivity : Activity() {
                     }
                     if (available) setOnClickListener {
                         pressAnim(this); choice.source = src
-                        choice.dpi = cp.clampDpi(src, choice.dpi); render()
+                        persistChoice(); render()
                     }
                 }
                 val fg = if (sel) Color.WHITE else if (available) INK else MUTED
@@ -769,20 +780,22 @@ class MainActivity : Activity() {
             addView(chipRow(sizes.map { it.first }, choice.pageName) { picked ->
                 val z = sizes.first { it.first == picked }
                 choice.pageName = z.first; choice.width300 = z.second; choice.height300 = z.third
-                render()
+                persistChoice(); render()
             })
             addView(tv("Color mode", 12f, MUTED, true))
             addView(chipRow(cp.colorModes.map { colorLabel(it) }, colorLabel(choice.colorMode)) { picked ->
-                choice.colorMode = cp.colorModes.first { colorLabel(it) == picked }; render()
+                choice.colorMode = cp.colorModes.first { colorLabel(it) == picked }
+                persistChoice(); render()
             })
             addView(tv("DPI", 12f, MUTED, true))
             addView(chipRow(cp.resolutionsFor(choice.source).map { it.toString() },
                 cp.clampDpi(choice.source, choice.dpi).toString()) {
-                choice.dpi = it.toInt(); render()
+                choice.dpi = it.toInt(); persistChoice(); render()
             })
             addView(tv("Format", 12f, MUTED, true))
             addView(chipRow(cp.imageFormats().map { formatLabel(it) }, formatLabel(choice.format)) { picked ->
-                choice.format = cp.imageFormats().first { formatLabel(it) == picked }; render()
+                choice.format = cp.imageFormats().first { formatLabel(it) == picked }
+                persistChoice(); render()
             })
             addView(btn(if (advancedOpen) "Hide advanced" else "Advanced", false) {
                 advancedOpen = !advancedOpen; render()
@@ -790,7 +803,7 @@ class MainActivity : Activity() {
             if (advancedOpen) {
                 if (cp.duplex && choice.source == "ADF")
                     addView(toggleRow("Duplex (both sides)", "Scanner advertises duplex ADF.",
-                        choice.duplex) { choice.duplex = it })
+                        choice.duplex) { choice.duplex = it; persistChoice() })
                 addView(btn("Refresh status", false) { refreshStatus() })
                 status?.problem()?.let { addView(tv(it, 13f, AMBER)) }
             }
@@ -973,8 +986,12 @@ class MainActivity : Activity() {
                 val s = try { Escl.status(ep) } catch (_: Exception) { null }
                 runOnUiThread {
                     endpoint = ep; caps = c; status = s; busy = false
-                    // capability-driven defaults
-                    if (!silent) {
+                    // Previous source/settings stand EXACTLY (Pages "+" reuses
+                    // them, reconnecting must not reset them). Capability
+                    // defaults apply only when nothing was ever chosen;
+                    // after that only a value this scanner cannot do at all
+                    // is corrected, everything else is left untouched.
+                    if (!choiceSaved) {
                         val adfLoaded = s?.adfState?.contains("Loaded", true) == true
                         choice.source = when {
                             c.hasAdf && adfLoaded -> "ADF"
@@ -983,16 +1000,34 @@ class MainActivity : Activity() {
                         }
                         choice.dpi = c.clampDpi(choice.source, 300)
                         choice.duplex = false
+                        choice.colorMode = if (c.colorModes.contains("RGB24")) "RGB24"
+                            else c.colorModes.first()
+                        choice.format = if (c.formats.contains("image/jpeg")) "image/jpeg"
+                            else c.imageFormats().first()
+                        val sizes = pageSizes(c)
+                        val a4 = sizes.firstOrNull { it.first == "A4" } ?: sizes.first()
+                        choice.pageName = a4.first; choice.width300 = a4.second
+                        choice.height300 = a4.third
+                        choiceSaved = true
                     } else {
-                        if (!c.sources().contains(choice.source)) choice.source = c.sources().first()
-                        choice.dpi = c.clampDpi(choice.source, choice.dpi)
-                        if (!c.duplex) choice.duplex = false
+                        if (choice.source !in c.sources())
+                            choice.source = if (c.hasPlaten) "Flatbed" else c.sources().first()
+                        if (choice.colorMode !in c.colorModes)
+                            choice.colorMode = if (c.colorModes.contains("RGB24")) "RGB24"
+                                else c.colorModes.first()
+                        if (choice.format !in c.imageFormats())
+                            choice.format = if (c.formats.contains("image/jpeg")) "image/jpeg"
+                                else c.imageFormats().first()
+                        if ((c.maxWidth300 > 0 && choice.width300 > c.maxWidth300 + 60) ||
+                            (c.maxHeight300 > 0 && choice.height300 > c.maxHeight300 + 60)) {
+                            val sizes = pageSizes(c)
+                            val a4 = sizes.firstOrNull { it.first == "A4" } ?: sizes.first()
+                            choice.pageName = a4.first; choice.width300 = a4.second
+                            choice.height300 = a4.third
+                        }
+                        // dpi/duplex kept exact; clamped only in the scan
+                        // snapshot if this source cannot reach them.
                     }
-                    choice.colorMode = if (c.colorModes.contains("RGB24")) "RGB24" else c.colorModes.first()
-                    choice.format = if (c.formats.contains("image/jpeg")) "image/jpeg" else c.imageFormats().first()
-                    val sizes = pageSizes(c)
-                    val a4 = sizes.firstOrNull { it.first == "A4" } ?: sizes.first()
-                    choice.pageName = a4.first; choice.width300 = a4.second; choice.height300 = a4.third
                     if (ep.name == "Scanner" && c.makeModel.isNotEmpty()) ep.name = c.makeModel
                     rememberScanner(ep, s?.human() ?: "")
                     if (silent) { render(); return@runOnUiThread }
@@ -1025,12 +1060,17 @@ class MainActivity : Activity() {
             }
         }
     }
-    // Pages "+" tile: ONE tap scans a new page directly into the SAME document.
-    // No chooser/navigation: last printer + last source/settings are reused as-is
-    // (Flatbed is the saved default when no source was ever chosen). To change
-    // source/settings, the user picks them on the Scan page before tapping +.
+    // Pages "+" tile: ONE tap scans a new page directly into the SAME document
+    // reusing the EXACT previous source and settings — no chooser, no
+    // reselection, no navigation, no high-DPI confirm. To change anything,
+    // the user picks it on the Scan page before tapping +.
+    // Only exception: previous source is ADF and the feeder is empty. Then
+    // never silently scan the flatbed instead — ask: load paper in the ADF,
+    // use flatbed (his explicit choice, becomes the new previous source),
+    // or cancel. If the scanner does not report ADF state, the ADF scan is
+    // attempted and this same dialog appears if it fails for empty feeder.
     private fun scanAnotherPage() {
-        if (busy || scanning) return  // ignore double-taps while a scan runs
+        if (busy || scanning || adfDialogShowing) return  // ignore double-taps
         val ep = endpoint ?: run {
             showBanner("No scanner connected. Set up your printer in Settings first.", true)
             screen = Screen.SETTINGS; render(); return
@@ -1038,9 +1078,8 @@ class MainActivity : Activity() {
         val sources = caps?.sources()?.ifEmpty { listOf(choice.source) } ?: listOf(choice.source)
         if (choice.source !in sources)
             choice.source = if ("Flatbed" in sources) "Flatbed" else sources.first()
-        choice.dpi = caps?.clampDpi(choice.source, choice.dpi) ?: choice.dpi
-        saveSaved()
-        doScan(ep)  // direct: also skips the high-DPI confirm, last settings stand
+        persistChoice()
+        doScan(ep)
     }
     private fun startScan() {
         val ep = endpoint ?: run {
@@ -1052,44 +1091,111 @@ class MainActivity : Activity() {
                 .setMessage("Files will be huge and scanning slow. 300 DPI is enough for documents and PDF.")
                 .setPositiveButton("Scan anyway") { _, _ -> doScan(ep) }
                 .setNegativeButton("Use 300 DPI") { _, _ ->
-                    choice.dpi = caps?.clampDpi(choice.source, 300) ?: 300; render()
+                    choice.dpi = caps?.clampDpi(choice.source, 300) ?: 300
+                    persistChoice(); render()
                 }.show()
             return
         }
         doScan(ep)
     }
+    private fun adfEmpty(st: ScannerStatusInfo?): Boolean {
+        if (st == null) return false
+        val all = (st.adfState + " " + st.reasons.joinToString(" ")).lowercase()
+        return "empty" in all || "nopaper" in all || "paperempty" in all ||
+            "no paper" in all || "paper out" in all
+    }
+    private fun isAdfEmptyError(msg: String): Boolean {
+        val m = msg.lowercase()
+        return "empty" in m || "nopaper" in m || "paperempty" in m ||
+            "no paper" in m || "no pages were received" in m ||
+            "http 409" in m || ("adf" in m && "paper" in m) ||
+            ("feeder" in m && "paper" in m)
+    }
+    private fun choiceSummary(): String =
+        "${choice.source} \u00b7 ${choice.dpi} DPI \u00b7 ${colorLabel(choice.colorMode)} \u00b7 " +
+            "${choice.pageName} \u00b7 ${formatLabel(choice.format)}" +
+            if (choice.duplex && choice.source == "ADF") " \u00b7 duplex" else ""
+    // ADF was the previous source but the feeder has no paper. Ask, never
+    // silently switch source. All other settings stay exactly as before.
+    private fun showAdfEmptyDialog(ep: ScannerEndpoint) {
+        if (isFinishing || adfDialogShowing) return
+        busy = false; scanning = false; lastScanFailed = true
+        val flatbedAvailable = caps == null || caps!!.sources().contains("Flatbed")
+        adfDialogShowing = true
+        val b = AlertDialog.Builder(this)
+            .setTitle("ADF feeder is empty")
+            .setMessage("Your last scan used the ADF feeder (${choiceSummary()}). " +
+                "There is no paper in the feeder now.\n\n" +
+                "Load paper on top, then tap \u201cLoad paper in ADF\u201d to scan from the " +
+                "feeder with the same settings" +
+                (if (flatbedAvailable) ", or put the page on the glass and use flatbed instead."
+                 else ".") +
+                " Nothing has been scanned yet.")
+            .setPositiveButton("Load paper in ADF") { _, _ ->
+                adfDialogShowing = false; doScan(ep)  // exact previous ADF scan
+            }
+            .setNeutralButton("Cancel") { _, _ ->
+                adfDialogShowing = false
+                showBanner("Scan cancelled. ADF feeder is empty \u2014 load paper, " +
+                    "or choose Flatbed glass, then scan again.", true)
+            }
+            .setOnCancelListener {
+                adfDialogShowing = false
+                showBanner("Scan cancelled. ADF feeder is empty \u2014 load paper, " +
+                    "or choose Flatbed glass, then scan again.", true)
+            }
+        if (flatbedAvailable) b.setNegativeButton("Use flatbed") { _, _ ->
+            adfDialogShowing = false
+            // His explicit choice: flatbed becomes the previous source for
+            // the next +, every other setting stays exactly the same.
+            choice.source = "Flatbed"; persistChoice(); doScan(ep)
+        }
+        render()
+        b.show()
+    }
     private fun doScan(ep: ScannerEndpoint) {
-        // Refresh status first: catches ADF empty / busy / offline before job.
-        busy = true; busyText = "Checking scanner…"; banner = null; render()
+        if (busy || scanning || adfDialogShowing) return
+        persistChoice()  // this source/settings are now the previous ones
+        // Refresh status first: catches ADF empty / busy / jam before job.
+        busy = true; busyText = "Checking scanner\u2026"; banner = null; render()
         io.execute {
             val fresh = try { Escl.status(ep) } catch (e: Exception) { null }
             runOnUiThread {
                 if (fresh != null) status = fresh
-                val prob = status?.problem()
+                val prob = fresh?.problem()
                 when {
-                    fresh == null -> { busy = false; lastScanFailed = true
-                        showBanner("Scanner did not answer — it may be offline or asleep. " +
-                            "Wake it, check same Wi-Fi, then tap Retry scan.", true) }
-                    prob != null && choice.source == "ADF" && "paper" in prob.lowercase() -> {
+                    // Jam first: its message also mentions paper.
+                    prob != null && "jam" in prob.lowercase() -> {
                         busy = false; lastScanFailed = true
-                        showBanner("ADF feeder is empty. Load paper on top, or choose " +
-                            "Flatbed glass on the Scan page.", true) }
-                    prob != null && "busy" in prob.lowercase() -> { busy = false; lastScanFailed = true
-                        showBanner("Scanner is busy with another job. Wait a moment, then Retry.", true) }
-                    prob != null && "jam" in prob.lowercase() -> { busy = false; lastScanFailed = true
                         showBanner("Paper jam. Clear it on the printer, then Retry.", true) }
+                    prob != null && "busy" in prob.lowercase() -> {
+                        busy = false; lastScanFailed = true
+                        showBanner("Scanner is busy with another job. Wait a moment, then Retry.", true) }
+                    choice.source == "ADF" && adfEmpty(fresh) -> {
+                        busy = false; showAdfEmptyDialog(ep) }
+                    // Status unknown/unreachable or ADF state not reported:
+                    // attempt the exact previous scan anyway. If the feeder
+                    // turns out empty, beginScan shows the fallback dialog;
+                    // if truly offline, its error banner explains.
                     else -> beginScan(ep)
                 }
             }
         }
     }
     private fun beginScan(ep: ScannerEndpoint) {
-        busy = true; scanning = true; busyText = "Starting scan…"; banner = null; render()
+        // Snapshot the exact previous choice for this job. Only capability
+        // clamps apply to the snapshot (DPI this source cannot reach,
+        // duplex only on a duplex ADF) — the saved choice is never mutated,
+        // so the next + reuses the same source/settings again.
+        val used = choice.copy(
+            dpi = caps?.clampDpi(choice.source, choice.dpi) ?: choice.dpi,
+            duplex = choice.duplex && choice.source == "ADF" && caps?.duplex != false)
+        busy = true; scanning = true
+        busyText = "Starting scan (${used.source})\u2026"; banner = null; render()
         val before = pages.size
         io.execute {
             try {
-                choice.dpi = caps?.clampDpi(choice.source, choice.dpi) ?: choice.dpi
-                val n = Escl.scan(ep, choice, caps,
+                val n = Escl.scan(ep, used, caps,
                     onProgress = { msg -> runOnUiThread { busyText = msg; render() } },
                     onPage = { bytes, ct ->
                         val page = Store.addPageBytes(this, bytes, ct)
@@ -1100,16 +1206,25 @@ class MainActivity : Activity() {
                     })
                 runOnUiThread {
                     busy = false; scanning = false; lastScanFailed = false; screen = Screen.EDIT
-                    showBanner("Scan complete: $n page(s) added (${pages.size} total). Tap + to scan another page, or Export PDF.")
+                    showBanner("Scan complete: $n page(s) added from ${used.source} " +
+                        "(${pages.size} total). Tap + to scan another page with the " +
+                        "same settings, or Export PDF.")
                 }
             } catch (e: Exception) {
                 runOnUiThread {
                     busy = false; scanning = false; lastScanFailed = true
                     if (pages.size > before) screen = Screen.EDIT
-                    val kept = if (pages.size > before)
-                        " ${pages.size - before} page(s) already received were kept." else ""
-                    showBanner((e.message ?: "Scan failed.") + kept +
-                        " Fix the cause, then tap Retry scan.", true)
+                    val msg = e.message ?: "Scan failed."
+                    if (used.source == "ADF" && pages.size == before &&
+                        isAdfEmptyError(msg)) {
+                        // Status did not warn us, the job did: same choice,
+                        // no silent flatbed scan.
+                        showAdfEmptyDialog(ep)
+                    } else {
+                        val kept = if (pages.size > before)
+                            " ${pages.size - before} page(s) already received were kept." else ""
+                        showBanner(msg + kept + " Fix the cause, then tap Retry scan.", true)
+                    }
                 }
             }
         }
@@ -1287,7 +1402,9 @@ class MainActivity : Activity() {
             setOnClickListener { pressAnim(this); scanAnotherPage() }
             addView(tv("+", 34f, TEAL, true).apply { gravity = Gravity.CENTER })
             addView(tv("Scan page", 11f, TEAL, true).apply { gravity = Gravity.CENTER })
-            addView(tv("add to doc \u00b7 ${choice.source}", 10f, MUTED).apply { gravity = Gravity.CENTER })
+            addView(tv("add to doc", 10f, MUTED).apply { gravity = Gravity.CENTER })
+            addView(tv("${choice.source} \u00b7 ${choice.dpi} DPI", 10f, MUTED)
+                .apply { gravity = Gravity.CENTER })
         })
         col.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false; setPadding(0, 0, dp(16), dp(4)); addView(thumbs)
