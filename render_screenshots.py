@@ -38,15 +38,21 @@ def chips(d,y,opts,sel):
                             outline=None if o==sel else BORDER)
         d.text((x+14,y+9),o,font=f,fill=(255,255,255) if o==sel else INK)
         x+=tw+8
-        if x>W-80: break
+        if x>W-32:
+            x=32; y+=44
     return y+44
 def header(d):
-    d.rounded_rectangle([16,20,56,60],radius=12,fill=TEAL)
-    f=font(20,True); d.text((29,28),"X",font=f,fill=(255,255,255))
-    text(d,66,22,"Xscanner",18,INK,True); text(d,66,44,"Network scanner for mobile",12,MUTED)
-    d.rounded_rectangle([W-76,28,W-16,52],radius=12,fill=SOFT)
-    text(d,W-66,33,"v0.1.2",11,TEAL)
-    return 76
+    # status bar (36px) kept clear: time left, icons right, header below it
+    f=font(13,True); d.text((20,10),"18:03",font=f,fill=INK)
+    for i in range(4): d.rectangle([W-96+i*7,22-i*3,W-92+i*7,24],fill=INK)
+    d.rounded_rectangle([W-58,11,W-30,23],radius=3,outline=INK,width=1)
+    d.rectangle([W-56,13,W-38,21],fill=INK)
+    d.rounded_rectangle([16,52,56,92],radius=12,fill=TEAL)
+    f=font(20,True); d.text((29,60),"X",font=f,fill=(255,255,255))
+    text(d,66,54,"Xscanner",18,INK,True); text(d,66,76,"Network scanner for mobile",12,MUTED)
+    d.rounded_rectangle([W-76,60,W-16,84],radius=12,fill=SOFT)
+    text(d,W-66,65,"v0.1.3",11,TEAL)
+    return 108
 def nav(d,sel):
     y=H-76
     d.rounded_rectangle([12,y,W-12,y+64],radius=32,fill=CARD,outline=BORDER)
@@ -99,16 +105,16 @@ y=text(d,32,cy,"Printer / scanner",15,INK,True)+4
 y=text(d,32,y,"Example Office MFP (sample)",16,INK,True)+2
 y=text(d,32,y,"192.168.1.50:443 \u00b7 Idle \u00b7 ADF Loaded",12,MUTED)+8
 y=button(d,y,"Change printer",False)
-y=top+150+12; top=y; cy=card(d,y,640)
+y=top+150+12; top=y; cy=card(d,y,590)
 y=text(d,32,cy,"Scan from",15,INK,True)+10
 for i,(t1,t2,sel) in enumerate([("Flatbed glass","One page on the glass",False),("ADF feeder","Many pages on top",True)]):
     x=32+i*242
-    d.rounded_rectangle([x,y,x+234,y+84],radius=18,fill=TEAL if sel else CARD,outline=None if sel else BORDER)
+    d.rounded_rectangle([x,y,x+234,y+88],radius=18,fill=TEAL if sel else CARD,outline=None if sel else BORDER)
     c=(255,255,255) if sel else INK
-    f=font(15,True); tw=d.textlength(t1,font=f); d.text((x+(234-tw)/2,y+22),t1,font=f,fill=c)
-    f=font(12); tw=d.textlength(t2,font=f); d.text((x+(234-tw)/2,y+46),t2,font=f,fill=c)
-y+=96
-for label,opts,sel in [("Page size",["A4","Letter","Legal","A5"],"A4"),
+    f=font(15,True); tw=d.textlength(t1,font=f); d.text((x+(234-tw)/2,y+24),t1,font=f,fill=c)
+    f=font(12); tw=d.textlength(t2,font=f); d.text((x+(234-tw)/2,y+48),t2,font=f,fill=c if sel else MUTED)
+y+=100
+for label,opts,sel in [("Page size",["A4","Letter","Legal","A5","Max area"],"A4"),
                        ("Color mode",["Color","Grayscale","Black & white"],"Color"),
                        ("DPI",["150","200","300","600"],"300"),
                        ("Format",["JPEG","PNG","PDF"],"JPEG")]:
@@ -193,7 +199,7 @@ y=button(d,y,"Search Wi-Fi")
 d.rounded_rectangle([32,y,W-32,y+58],radius=14,fill=CARD,outline=BORDER)
 text(d,46,y+8,"Example Office MFP (sample)",15,INK,True)
 text(d,46,y+32,"https://192.168.1.50:443/eSCL",12,MUTED)
-y=top+210+12; top=y; cy=card(d,y,300)
+y=top+210+12; top=y; cy=card(d,y,345)
 y=text(d,32,cy,"Manual connection",16,INK,True)+4
 y=text(d,32,y,"Use the printer IP from its panel or your router list.",13,MUTED)+12
 for label,val in [("IP address or hostname","192.168.1.50"),("Port","443")]:

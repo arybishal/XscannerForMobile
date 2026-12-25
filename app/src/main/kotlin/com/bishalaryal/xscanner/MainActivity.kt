@@ -20,6 +20,7 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.*
 import org.json.JSONObject
 import java.io.File
@@ -28,7 +29,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.1.2"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.1.3"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private val BG = Color.parseColor("#F6F7FB")
@@ -73,9 +74,12 @@ class MainActivity : Activity() {
     private var updateChecked = false
     private var advancedOpen = false
     private var lastScanFailed = false
+    private var statusInset = 0   // status-bar height px, from WindowInsets
+    private var navInset = 0      // navigation-bar height px, from WindowInsets
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         pages = Store.loadSession(this)
         loadSaved()
         render()
@@ -114,15 +118,19 @@ class MainActivity : Activity() {
             setTextColor(if (primary) Color.WHITE else TEAL)
             background = roundBg(if (primary) TEAL else TEAL_SOFT, 22)
             minHeight = dp(48); stateListAnimator = null
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(8) }
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
             setOnClickListener { pressAnim(this); onClick() }
         }
     private fun bigBtn(text: String, onClick: () -> Unit): Button =
         btn(text, true, onClick).apply {
-            textSize = 20f
+            textSize = 20f; minHeight = dp(72)
+            setPadding(dp(12), dp(16), dp(12), dp(16))
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(72)).apply { topMargin = dp(12) }
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
         }
     private fun pressAnim(v: View) {
         v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90).withEndAction {
@@ -130,7 +138,18 @@ class MainActivity : Activity() {
         }.start()
     }
     private fun chipRow(options: List<String>, selectedValue: String, onPick: (String) -> Unit): View {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        // Chips wrap onto the next line instead of scrolling sideways, so no
+        // option (e.g. "Max area") is ever half-clipped at the card edge.
+        val avail = resources.displayMetrics.widthPixels - dp(64)  // page + card padding
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        var row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        wrap.addView(row)
+        var rowWidth = 0
         options.forEach { opt ->
             val sel = opt == selectedValue
             val chip = TextView(this).apply {
@@ -140,18 +159,20 @@ class MainActivity : Activity() {
                 background = roundBg(if (sel) TEAL else Color.WHITE, 18, if (sel) null else BORDER)
                 setPadding(dp(14), dp(8), dp(14), dp(8)); minHeight = dp(36)
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { rightMargin = dp(8) }
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(8); bottomMargin = dp(8) }
                 setOnClickListener { pressAnim(this); onPick(opt) }
             }
-            row.addView(chip)
+            chip.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            val w = chip.measuredWidth + dp(8)
+            if (rowWidth > 0 && rowWidth + w > avail) {
+                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                wrap.addView(row); rowWidth = 0
+            }
+            row.addView(chip); rowWidth += w
         }
-        return HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            setPadding(0, dp(4), dp(16), dp(4))
-            addView(row)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
+        return wrap
     }
     private fun field(label: String, value: String, hint: String, numeric: Boolean = false,
                       onChange: (String) -> Unit): View {
@@ -242,7 +263,9 @@ class MainActivity : Activity() {
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(124))  // clear of fixed bottom nav
+            // top clears the status bar, bottom (96dp + nav inset) clears the
+            // floating bottom nav so the Scan button is never under it
+            setPadding(dp(16), dp(16) + statusInset, dp(16), dp(96) + navInset)
         }
         col.addView(header())
         bannerView()?.let { col.addView(it) }
@@ -264,8 +287,30 @@ class MainActivity : Activity() {
         }
         scroll.addView(col)
         root.addView(scroll)
-        root.addView(bottomNav())
+        val nav = bottomNav()
+        root.addView(nav)
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val top: Int; val bottom: Int
+            if (Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                top = bars.top; bottom = bars.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                top = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                bottom = insets.systemWindowInsetBottom
+            }
+            if (top != statusInset || bottom != navInset) {
+                statusInset = top; navInset = bottom
+                col.setPadding(dp(16), dp(16) + statusInset, dp(16), dp(96) + navInset)
+                (nav.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(12) + navInset
+                nav.requestLayout()
+            }
+            insets
+        }
         setContentView(root)
+        root.requestApplyInsets()
         col.alpha = 0f; col.translationY = dp(12).toFloat()
         col.animate().alpha(1f).translationY(0f).setDuration(260).start()
     }
@@ -275,9 +320,10 @@ class MainActivity : Activity() {
             background = roundBg(Color.WHITE, 32, BORDER)
             elevation = dp(8).toFloat()
             setPadding(dp(8), dp(6), dp(8), dp(6))
+            minimumHeight = dp(64)
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(64), Gravity.BOTTOM
-            ).apply { leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(12) }
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
+            ).apply { leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(12) + navInset }
         }
         val items = listOf(
             Triple(Screen.HOME, R.drawable.ic_home, "Home"),
@@ -410,18 +456,16 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(10) }
             }
-            listOf("Flatbed" to "Flatbed glass\nOne page on the glass",
-                   "ADF" to "ADF feeder\nMany pages on top").forEachIndexed { i, (src, label) ->
+            listOf(Triple("Flatbed", "Flatbed glass", "One page on the glass"),
+                   Triple("ADF", "ADF feeder", "Many pages on top")).forEachIndexed { i, (src, title, sub) ->
                 val available = cp.sources().contains(src)
                 val sel = choice.source == src
-                val opt = TextView(this@MainActivity).apply {
-                    text = label + if (available) "" else "\n(not available)"
-                    textSize = 15f; gravity = Gravity.CENTER
-                    setTextColor(if (sel) Color.WHITE else if (available) INK else MUTED)
-                    if (sel) setTypeface(typeface, Typeface.BOLD)
+                val opt = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                     background = roundBg(if (sel) TEAL else Color.WHITE, 18, if (sel) null else BORDER)
-                    setPadding(dp(10), dp(18), dp(10), dp(18)); minHeight = dp(84)
-                    layoutParams = LinearLayout.LayoutParams(0, dp(84), 1f).apply {
+                    setPadding(dp(10), dp(14), dp(10), dp(14)); minimumHeight = dp(88)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         if (i == 0) rightMargin = dp(6) else leftMargin = dp(6)
                     }
                     if (available) setOnClickListener {
@@ -429,6 +473,12 @@ class MainActivity : Activity() {
                         choice.dpi = cp.clampDpi(src, choice.dpi); render()
                     }
                 }
+                val fg = if (sel) Color.WHITE else if (available) INK else MUTED
+                opt.addView(tv(title, 15f, fg, true).apply { gravity = Gravity.CENTER })
+                opt.addView(tv(sub, 12f, if (sel) Color.WHITE else MUTED).apply {
+                    gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) })
+                if (!available) opt.addView(tv("(not available)", 11f, MUTED).apply {
+                    gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) })
                 row.addView(opt)
             }
             addView(row)
@@ -815,7 +865,9 @@ class MainActivity : Activity() {
             fun smallBtn(label: String, action: () -> Unit) = Button(this@MainActivity).apply {
                 text = label; textSize = 13f; isAllCaps = false; setTextColor(TEAL)
                 background = roundBg(TEAL_SOFT, 18); minHeight = dp(44); stateListAnimator = null
-                layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(6); topMargin = dp(10) }
+                setPadding(dp(6), dp(8), dp(6), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { rightMargin = dp(6); topMargin = dp(10) }
                 setOnClickListener { pressAnim(this); action() }
             }
             row.addView(smallBtn("Rotate left") { page.rotation = (page.rotation + 270) % 360; saveRender() })
