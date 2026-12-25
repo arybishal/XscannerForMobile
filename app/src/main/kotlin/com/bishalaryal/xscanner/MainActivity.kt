@@ -1,5 +1,8 @@
 package com.bishalaryal.xscanner
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
@@ -26,6 +29,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,7 +39,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.2.0"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.2.1"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -96,6 +100,8 @@ class MainActivity : Activity() {
     private var mHost = ""; private var mPort = "443"; private var mScheme = "https"
     private var mPath = "/eSCL"; private var mSelfSigned = false
     private var manualOpen = false  // Manual connection starts collapsed
+    private var manualAnimator: ValueAnimator? = null
+    private var manualAnimGen = 0  // stale animator callbacks are ignored
 
     // discovery
     private val discovered = mutableListOf<ScannerEndpoint>()
@@ -146,6 +152,7 @@ class MainActivity : Activity() {
         if (System.currentTimeMillis() - lastSavedCheckAt > 20_000L) checkSavedScanners()
     }
     override fun onDestroy() {
+        manualAnimGen++; manualAnimator?.cancel(); manualAnimator = null
         savedHandler.removeCallbacks(savedCheckRunnable); stopDiscovery()
         editGen++; shownBitmaps.forEach { if (!it.isRecycled) it.recycle() }
         shownBitmaps.clear(); super.onDestroy()
@@ -168,6 +175,21 @@ class MainActivity : Activity() {
                 if (gen != editGen || isFinishing || isDestroyed) {
                     if (!bmp.isRecycled) bmp.recycle()
                 } else { collect.add(bmp); iv.setImageBitmap(bmp) }
+            }
+        }
+    }
+    /** Async editor bitmap (crop ignored, handles show what will be cut). */
+    private fun loadEditorBitmap(editor: EditorView, page: PageItem, maxDim: Int,
+                                 gen: Int, collect: MutableList<Bitmap>) {
+        io.execute {
+            val bmp = try {
+                Store.renderPage(page, maxDim, ignoreCrop = true, applyScale = false)
+            } catch (_: Throwable) { null }
+            runOnUiThread {
+                if (bmp == null) return@runOnUiThread
+                if (gen != editGen || isFinishing || isDestroyed) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                } else { collect.add(bmp); editor.setBitmap(bmp) }
             }
         }
     }
@@ -217,10 +239,109 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
         }
+    /** Compact equal-width action button for editor action rows. */
+    private fun smallBtn(label: String, action: () -> Unit) = Button(this).apply {
+        text = label; textSize = 12f; isAllCaps = false; setTextColor(TEAL)
+        background = roundBg(TEAL_SOFT, 18); minHeight = dp(44); stateListAnimator = null
+        setPadding(dp(6), dp(8), dp(6), dp(8))
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            .apply { rightMargin = dp(6); topMargin = dp(8) }
+        setOnClickListener { pressAnim(this); action() }
+    }
+    private fun actionRow(vararg buttons: Button): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            buttons.forEach { addView(it) }
+        }
     private fun pressAnim(v: View) {
         v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90).withEndAction {
             v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
         }.start()
+    }
+    /** True when the user turned animations off system-wide (reduced motion). */
+    private fun reducedMotion(): Boolean {
+        if (!ValueAnimator.areAnimatorsEnabled()) return true
+        return try {
+            Settings.Global.getFloat(contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f ||
+            Settings.Global.getFloat(contentResolver,
+                Settings.Global.TRANSITION_ANIMATION_SCALE, 1f) == 0f
+        } catch (_: Exception) { false }
+    }
+    /**
+     * Smooth Manual connection expand/collapse, in place: height + alpha on
+     * the body, chevron rotates 0<->180. No render(), so the ScrollView never
+     * moves (no scroll jump) and typed values/cursor in the fields survive.
+     * A mid-animation tap reverses from the current height/alpha/rotation.
+     */
+    private fun toggleManual(head: View, body: LinearLayout, chevron: TextView,
+                             subtitle: TextView) {
+        manualOpen = !manualOpen
+        val open = manualOpen
+        subtitle.text = if (open)
+            "Use the printer IP from its panel or your router list."
+            else "Connect by IP address \u00B7 tap to expand"
+        head.contentDescription =
+            "Manual connection, " + if (open) "expanded, tap to collapse"
+            else "collapsed, tap to expand"
+        // Capture where the previous animation had got to, then retire it:
+        // bumping the generation makes its end callback a no-op.
+        val startH = when {
+            body.visibility != View.VISIBLE -> 0
+            body.layoutParams.height > 0 -> body.layoutParams.height
+            else -> body.height
+        }
+        val startAlpha = if (body.visibility == View.VISIBLE) body.alpha else 0f
+        val startRot = chevron.rotation
+        manualAnimGen++; manualAnimator?.cancel(); manualAnimator = null
+        val targetRot = if (open) 180f else 0f
+        if (reducedMotion()) {
+            body.visibility = if (open) View.VISIBLE else View.GONE
+            body.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            body.alpha = 1f; chevron.rotation = targetRot
+            body.requestLayout(); return
+        }
+        // Measure the body's natural height at the card's inner width.
+        val cardW = (body.parent as? View)?.let { it.width - it.paddingLeft - it.paddingRight }
+            ?.takeIf { it > 0 }
+            ?: (resources.displayMetrics.widthPixels - dp(14 + 13) * 2)
+        body.measure(View.MeasureSpec.makeMeasureSpec(cardW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val fullH = body.measuredHeight.coerceAtLeast(1)
+        val endH = if (open) fullH else 0
+        val endAlpha = if (open) 1f else 0f
+        body.visibility = View.VISIBLE
+        body.layoutParams.height = startH; body.alpha = startAlpha
+        body.requestLayout()
+        // Duration scales with the distance left to travel, so reversing
+        // halfway is proportionally quicker instead of restarting the clock.
+        val frac = (kotlin.math.abs(endH - startH).toFloat() / fullH).coerceIn(0.25f, 1f)
+        val gen = manualAnimGen
+        manualAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = ((if (open) 280L else 240L) * frac).toLong().coerceAtLeast(60L)
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { a ->
+                if (gen != manualAnimGen) return@addUpdateListener
+                val t = a.animatedFraction
+                body.layoutParams.height =
+                    (startH + (endH - startH) * t).toInt().coerceAtLeast(0)
+                body.alpha = startAlpha + (endAlpha - startAlpha) * t
+                chevron.rotation = startRot + (targetRot - startRot) * t
+                body.requestLayout()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (gen != manualAnimGen) return
+                    manualAnimator = null
+                    body.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                    body.alpha = 1f
+                    body.visibility = if (open) View.VISIBLE else View.GONE
+                    chevron.rotation = targetRot
+                    body.requestLayout()
+                }
+            })
+            start()
+        }
     }
     private fun chipRow(options: List<String>, selectedValue: String, onPick: (String) -> Unit): View {
         // Chips wrap onto the next line instead of scrolling sideways, so no
@@ -339,6 +460,10 @@ class MainActivity : Activity() {
 
     // ---------- shell ----------
     private fun render() {
+        // A rebuild replaces the view tree; any in-flight Manual connection
+        // animation belongs to the old tree and must not touch the new one.
+        // manualOpen already holds the target state, so the new tree is right.
+        manualAnimGen++; manualAnimator?.cancel(); manualAnimator = null
         // Preserve scroll: remember where the outgoing screen was scrolled to,
         // so chip/toggle/theme clicks (which re-render) never jump to top.
         val prevScreen = renderedScreen
@@ -926,11 +1051,34 @@ class MainActivity : Activity() {
             }
         })
         col.addView(card().apply {
-            // Collapsed by default: one compact tappable row, expands on tap.
+            // Collapsed by default: one compact tappable row. The body is
+            // always built (GONE when collapsed) so expand/collapse animates
+            // in place — height + alpha + chevron rotation, no render(), so
+            // scroll never jumps and typed values are retained.
+            val subtitle = tv(if (manualOpen)
+                "Use the printer IP from its panel or your router list."
+                else "Connect by IP address \u00B7 tap to expand", 12f, MUTED)
+            val chevron = tv("\u25BC", 14f, TEAL, true).apply {
+                setPadding(dp(10), 0, dp(2), 0)
+                rotation = if (manualOpen) 180f else 0f
+            }
+            val body = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = true; clipToPadding = true
+                visibility = if (manualOpen) View.VISIBLE else View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
             val head = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(44)
-                setOnClickListener { pressAnim(this); manualOpen = !manualOpen; render() }
+                contentDescription = "Manual connection, " +
+                    if (manualOpen) "expanded, tap to collapse"
+                    else "collapsed, tap to expand"
+                setOnClickListener {
+                    pressAnim(this); toggleManual(this, body, chevron, subtitle)
+                }
             }
             val headTexts = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -938,26 +1086,23 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             headTexts.addView(tv("Manual connection", 15f, INK, true))
-            headTexts.addView(tv(if (manualOpen)
-                "Use the printer IP from its panel or your router list."
-                else "Connect by IP address \u00B7 tap to expand", 12f, MUTED))
+            headTexts.addView(subtitle)
             head.addView(headTexts)
-            head.addView(tv(if (manualOpen) "\u25B2" else "\u25BC", 14f, TEAL, true)
-                .apply { setPadding(dp(10), 0, dp(2), 0) })
+            head.addView(chevron)
             addView(head)
-            if (!manualOpen) return@apply
-            addView(field("IP address or hostname", mHost, "192.168.1.50") { mHost = it })
-            addView(field("Port", mPort, "443", numeric = true) { mPort = it })
-            addView(tv("Connection", 12f, MUTED, true))
-            addView(chipRow(listOf("https", "http"), mScheme) { mScheme = it; render() })
-            addView(field("eSCL path", mPath, "/eSCL") { mPath = it })
-            addView(toggleRow("Allow self-signed certificate",
+            body.addView(field("IP address or hostname", mHost, "192.168.1.50") { mHost = it })
+            body.addView(field("Port", mPort, "443", numeric = true) { mPort = it })
+            body.addView(tv("Connection", 12f, MUTED, true))
+            body.addView(chipRow(listOf("https", "http"), mScheme) { mScheme = it; render() })
+            body.addView(field("eSCL path", mPath, "/eSCL") { mPath = it })
+            body.addView(toggleRow("Allow self-signed certificate",
                 "Only for your own scanner on your LAN, if https fails.", mSelfSigned) { mSelfSigned = it })
-            addView(btn("Connect") {
+            body.addView(btn("Connect") {
                 if (mHost.isBlank()) { showBanner("Enter the scanner IP address first.", true); return@btn }
                 connect(ScannerEndpoint("Scanner", mHost.trim(), mPort.toIntOrNull() ?: 443,
                     mScheme, mPath.ifBlank { "/eSCL" }, mSelfSigned))
             })
+            addView(body)
         })
     }
     private fun colorLabel(m: String): String = when (m) {
@@ -1409,123 +1554,106 @@ class MainActivity : Activity() {
         col.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false; setPadding(0, 0, dp(16), dp(4)); addView(thumbs)
         })
-        col.addView(tv("Tap a page to edit \u00b7 long-press and drag a page to reorder \u00b7 tap the big preview for full screen",
+        col.addView(tv("Tap a page to open it in the editor \u00b7 long-press and drag a page to reorder",
             11f, MUTED).apply { setPadding(dp(2), 0, dp(2), dp(10)) })
-        // Prominent multi-page PDF export, right under the pages.
+        // ONE editor: a single preview with the crop handles visible on it.
+        // No separate preview / crop / edit areas. Pinch zooms this same
+        // preview; full-screen is this same editor, bigger.
         col.addView(card().apply {
-            addView(tv("Document \u00b7 ${pages.size} page(s)", 15f, INK, true))
-            addView(tv("Tap + above to scan more pages into this same document, then export one PDF with all pages.", 12f, MUTED)
-                .apply { setPadding(0, dp(4), 0, 0) })
-            addView(bigBtn("Export PDF (${pages.size} page${if (pages.size == 1) "" else "s"})") { exportPdf(share = false) })
-            addView(btn("Share PDF", false) { exportPdf(share = true) })
-        })
-        col.addView(card().apply {
-            addView(ImageView(this@MainActivity).apply {
-                loadPageBitmap(this, page, 800, gen, newBitmaps)
-                adjustViewBounds = true
-                // Resize scale is visible here: smaller = margins, larger = zoomed crop.
-                scaleType = if (page.scale > 1f) ImageView.ScaleType.CENTER_CROP
-                            else ImageView.ScaleType.FIT_CENTER
-                if (page.scale < 1f) {
-                    val pad = ((1f - page.scale) * dp(190)).toInt()
-                    setPadding(pad, pad, pad, pad)
-                }
-                background = roundBg(TEAL_SOFT, 14)
-                contentDescription = "Page ${selected + 1} preview. Tap for full screen."
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(380))
-                setOnClickListener { fullScreenPreview() }
-            })
-            addView(tv("Page ${selected + 1} of ${pages.size} \u00b7 size ${(page.scale * 100).toInt()}%" +
-                (if (page.deskew != 0f) " \u00b7 straightened ${page.deskew}\u00b0" else "") +
-                " \u00b7 tap preview for full screen", 11f, MUTED)
-                .apply { setPadding(dp(2), dp(6), dp(2), 0) })
-            val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            fun smallBtn(label: String, action: () -> Unit) = Button(this@MainActivity).apply {
-                text = label; textSize = 12f; isAllCaps = false; setTextColor(TEAL)
-                background = roundBg(TEAL_SOFT, 18); minHeight = dp(44); stateListAnimator = null
-                setPadding(dp(6), dp(8), dp(6), dp(8))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { rightMargin = dp(6); topMargin = dp(10) }
-                setOnClickListener { pressAnim(this); action() }
+            val head = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             }
-            row.addView(smallBtn("Rotate left") { page.rotation = (page.rotation + 270) % 360; saveRender() })
-            row.addView(smallBtn("Rotate right") { page.rotation = (page.rotation + 90) % 360; saveRender() })
-            row.addView(smallBtn("Duplicate") {
-                val copy = page.copy(id = System.currentTimeMillis().toString())
-                pages.add(selected + 1, copy); selected++; saveRender()
-            })
-            addView(row)
-            val row2 = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            row2.addView(smallBtn("Move left") {
-                if (selected > 0) { pages.removeAt(selected); pages.add(selected - 1, page); selected--; saveRender() }
-            })
-            row2.addView(smallBtn("Move right") {
-                if (selected < pages.lastIndex) { pages.removeAt(selected); pages.add(selected + 1, page); selected++; saveRender() }
-            })
-            row2.addView(smallBtn("Delete") {
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Delete page ${selected + 1}?")
-                    .setMessage("The scanned page file will be removed.")
-                    .setPositiveButton("Delete") { _, _ ->
-                        File(page.file).delete(); pages.removeAt(selected)
-                        selected = selected.coerceAtMost(maxOf(0, pages.lastIndex)); saveRender()
-                    }
-                    .setNegativeButton("Cancel", null).show()
-            })
-            addView(row2)
-            val row3 = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            row3.addView(smallBtn("Full screen") { fullScreenPreview() })
-            row3.addView(smallBtn("Straighten") {
-                page.deskew = 0f; saveRender()
-            })
-            row3.addView(smallBtn("Reset size") { page.scale = 1f; saveRender() })
-            addView(row3)
-        })
-        col.addView(card().apply {
-            addView(tv("Crop page ${selected + 1}", 15f, INK, true))
-            addView(tv("Drag the corners or edges, or drag inside the box to move it.",
-                12f, MUTED).apply { setPadding(0, dp(4), 0, dp(8)) })
-            val cropBmp = try {
-                Store.renderPage(page, 700, ignoreCrop = true, applyScale = false)
-            } catch (_: Throwable) { null }
-            if (cropBmp != null) {
-                newBitmaps.add(cropBmp)
-                val d = displayedCrop(page)
-                addView(CropView(this@MainActivity, cropBmp, d[0], d[1], d[2], d[3], TEAL,
-                    onDone = { saveRender() })
-                { dl, dt, dr, db -> applyDisplayedCrop(page, dl, dt, dr, db) }.apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            head.addView(tv("Editor \u00b7 Page ${selected + 1} of ${pages.size}", 15f, INK, true)
+                .apply {
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
-            }
-            addView(btn("Reset crop", false) {
-                page.cropL = 0f; page.cropT = 0f; page.cropR = 0f; page.cropB = 0f; saveRender()
+            head.addView(smallBtn("Full screen") { fullScreenEditor() }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT)
             })
+            addView(head)
+            val d = displayedCrop(page)
+            val editor = EditorView(this@MainActivity, TEAL, MUTED,
+                d[0], d[1], d[2], d[3],
+                visualScale = page.scale,
+                onDone = { saveRender() })
+            { dl, dt, dr, db -> applyDisplayedCrop(page, dl, dt, dr, db) }.apply {
+                background = roundBg(TEAL_SOFT, 14)
+                contentDescription = "Page ${selected + 1} editor. Drag the crop " +
+                    "handles to crop, pinch to zoom, double-tap to toggle zoom."
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(420)).apply {
+                    topMargin = dp(8) }
+            }
+            loadEditorBitmap(editor, page, 1000, gen, newBitmaps)
+            addView(editor)
+            addView(tv("Drag handles or edges to crop \u00b7 drag inside the box to move it \u00b7 " +
+                "pinch to zoom, double-tap to reset zoom \u00b7 size ${(page.scale * 100).toInt()}%" +
+                (if (page.deskew != 0f) " \u00b7 straightened ${page.deskew}\u00b0" else "") +
+                " \u00b7 edits save automatically",
+                11f, MUTED).apply { setPadding(dp(2), dp(6), dp(2), 0) })
+            // Page actions, right under the one preview.
+            addView(actionRow(
+                smallBtn("Rotate left") { page.rotation = (page.rotation + 270) % 360; saveRender() },
+                smallBtn("Rotate right") { page.rotation = (page.rotation + 90) % 360; saveRender() },
+                smallBtn("Duplicate") {
+                    val copy = page.copy(id = System.currentTimeMillis().toString())
+                    pages.add(selected + 1, copy); selected++; saveRender()
+                }))
+            addView(actionRow(
+                smallBtn("Move left") {
+                    if (selected > 0) { pages.removeAt(selected); pages.add(selected - 1, page); selected--; saveRender() }
+                },
+                smallBtn("Move right") {
+                    if (selected < pages.lastIndex) { pages.removeAt(selected); pages.add(selected + 1, page); selected++; saveRender() }
+                },
+                smallBtn("Delete") {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Delete page ${selected + 1}?")
+                        .setMessage("The scanned page file will be removed.")
+                        .setPositiveButton("Delete") { _, _ ->
+                            File(page.file).delete(); pages.removeAt(selected)
+                            selected = selected.coerceAtMost(maxOf(0, pages.lastIndex)); saveRender()
+                        }
+                        .setNegativeButton("Cancel", null).show()
+                }))
+            addView(actionRow(
+                smallBtn("Reset crop") {
+                    page.cropL = 0f; page.cropT = 0f; page.cropR = 0f; page.cropB = 0f; saveRender()
+                },
+                smallBtn("Reset zoom") { editor.resetZoom() },
+                smallBtn("Reset all edits") {
+                    page.rotation = 0; page.cropL = 0f; page.cropR = 0f; page.cropT = 0f; page.cropB = 0f
+                    page.brightness = 0; page.contrast = 0; page.grayscale = false
+                    page.deskew = 0f; page.scale = 1f; saveRender()
+                }))
         })
+        // Adjust: only brightness, contrast, straighten, resize, grayscale.
+        // (Crop is the handles on the preview above — no duplicate sliders.)
         col.addView(card().apply {
             addView(tv("Adjust page ${selected + 1}", 15f, INK, true))
-            addView(slider("Crop left", (page.cropL * 100).toInt(), 45) { page.cropL = it / 100f })
-            addView(slider("Crop right", (page.cropR * 100).toInt(), 45) { page.cropR = it / 100f })
-            addView(slider("Crop top", (page.cropT * 100).toInt(), 45) { page.cropT = it / 100f })
-            addView(slider("Crop bottom", (page.cropB * 100).toInt(), 45) { page.cropB = it / 100f })
             addView(slider("Brightness", page.brightness + 100, 200,
                 { "${it - 100}" }) { page.brightness = it - 100 })
             addView(slider("Contrast", page.contrast + 100, 200,
                 { "${it - 100}" }) { page.contrast = it - 100 })
-            addView(slider("Straighten (deskew)", (page.deskew * 2).toInt() + 20, 40,
+            addView(slider("Straighten strength", (page.deskew * 2).toInt() + 20, 40,
                 { "${(it - 20) / 2f}\u00b0" }) { page.deskew = (it - 20) / 2f })
             addView(slider("Resize page", (page.scale * 100).toInt(), 150,
-                { "$it%" }) { page.scale = (it.coerceIn(50, 150)) / 100f })
+                { "${it.coerceIn(50, 150)}%" }) { page.scale = (it.coerceIn(50, 150)) / 100f })
             addView(toggleRow("Grayscale", "", page.grayscale) { page.grayscale = it; saveRender() })
             addView(btn("Reset adjustments", false) {
-                page.rotation = 0; page.cropL = 0f; page.cropR = 0f; page.cropT = 0f; page.cropB = 0f
                 page.brightness = 0; page.contrast = 0; page.grayscale = false
                 page.deskew = 0f; page.scale = 1f; saveRender()
             })
         })
+        // Save / export: one place, PDF first.
         col.addView(card().apply {
-            addView(tv("Export ${pages.size} page(s)", 15f, INK, true))
+            addView(tv("Save / export ${pages.size} page(s)", 15f, INK, true))
+            addView(tv("Tap + above to scan more pages into this same document, " +
+                "then export one PDF with all pages.", 12f, MUTED)
+                .apply { setPadding(0, dp(4), 0, 0) })
             addView(bigBtn("Export PDF (${pages.size} page${if (pages.size == 1) "" else "s"}) to Downloads") { exportPdf(share = false) })
             addView(btn("Share PDF", false) { exportPdf(share = true) })
             addView(btn("Save JPEG pages to Downloads", false) { exportImages(png = false) })
@@ -1557,17 +1685,32 @@ class MainActivity : Activity() {
         }
         Store.saveSession(this, pages)  // live-save; preview refreshes on next render
     }
-    private fun fullScreenPreview() {
+    /**
+     * Full-screen is the SAME editor in zoom mode — same EditorView, same
+     * crop handles, same pinch/pan — just bigger. Not a separate preview.
+     * Crop changes here live-save; closing refreshes the inline editor.
+     */
+    private fun fullScreenEditor() {
         if (pages.isEmpty()) return
         val page = pages[selected.coerceIn(0, pages.lastIndex)]
         val bmp = try {
-            Store.renderPage(page, 1600, applyScale = false)
+            Store.renderPage(page, 1600, ignoreCrop = true, applyScale = false)
         } catch (_: Throwable) { null } ?: run {
-            showBanner("Preview could not be loaded for this page.", true); return
+            showBanner("Editor could not be loaded for this page.", true); return
         }
         val dialog = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        root.addView(ZoomImageView(this, bmp), FrameLayout.LayoutParams(
+        val d = displayedCrop(page)
+        val editor = EditorView(this, TEAL, Color.WHITE,
+            d[0], d[1], d[2], d[3],
+            visualScale = page.scale,
+            onDone = { Store.saveSession(this, pages) })
+        { dl, dt, dr, db -> applyDisplayedCrop(page, dl, dt, dr, db) }.apply {
+            contentDescription = "Page ${selected + 1} editor, full screen. " +
+                "Drag the crop handles to crop, pinch to zoom."
+            setBitmap(bmp)
+        }
+        root.addView(editor, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
@@ -1575,9 +1718,17 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.argb(170, 0, 0, 0))
         }
         bar.addView(TextView(this).apply {
-            text = "Page ${selected + 1} of ${pages.size} \u00b7 pinch to zoom, drag to pan"
+            text = "Page ${selected + 1} of ${pages.size} \u00b7 pinch to zoom \u00b7 drag handles to crop"
             textSize = 13f; setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        bar.addView(Button(this).apply {
+            text = "Reset zoom"; isAllCaps = false; setTextColor(Color.WHITE)
+            background = roundBg(TEAL, 18); minHeight = dp(44)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
+            setOnClickListener { editor.resetZoom() }
         })
         bar.addView(Button(this).apply {
             text = "Close"; isAllCaps = false; setTextColor(Color.WHITE)
@@ -1588,7 +1739,10 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM))
         dialog.setContentView(root)
-        dialog.setOnDismissListener { if (!bmp.isRecycled) bmp.recycle() }
+        dialog.setOnDismissListener {
+            if (!bmp.isRecycled) bmp.recycle()
+            render()  // inline editor shows any crop changed full-screen
+        }
         dialog.show()
     }
     private fun saveRender() { Store.saveSession(this, pages); render() }
