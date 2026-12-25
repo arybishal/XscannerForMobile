@@ -29,7 +29,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.1.4"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.1.5"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -83,6 +83,9 @@ class MainActivity : Activity() {
     private var updateDismissed = false
     private var advancedOpen = false
     private var lastScanFailed = false
+    private val scrollPositions = mutableMapOf<Screen, Int>()
+    private var activeScroll: ScrollView? = null
+    private var renderedScreen: Screen? = null
     private var statusInset = 0   // status-bar height px, from WindowInsets
     private var navInset = 0      // navigation-bar height px, from WindowInsets
 
@@ -109,25 +112,26 @@ class MainActivity : Activity() {
         }
     private fun tv(text: String, size: Float = 14f, color: Int = INK, bold: Boolean = false): TextView =
         TextView(this).apply {
-            this.text = text; textSize = size; setTextColor(color)
-            if (bold) setTypeface(typeface, Typeface.BOLD)
+            this.text = text; textSize = (size - 1.5f).coerceAtLeast(10.5f); setTextColor(color)
+            typeface = if (bold) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.create("sans-serif", Typeface.NORMAL)
+            if (bold) paint.isFakeBoldText = false
             setLineSpacing(0f, 1.15f)
         }
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = roundBg(CARD, 20, BORDER)
-        setPadding(dp(16), dp(16), dp(16), dp(16))
+        background = roundBg(CARD, 16, BORDER)
+        setPadding(dp(13), dp(12), dp(13), dp(12))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(12) }
     }
     private fun btn(text: String, primary: Boolean = true, onClick: () -> Unit): Button =
         Button(this).apply {
-            this.text = text; textSize = 15f; isAllCaps = false
+            this.text = text; textSize = 13.5f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); isAllCaps = false
             setTextColor(if (primary) Color.WHITE else TEAL)
             background = roundBg(if (primary) TEAL else TEAL_SOFT, 22)
-            minHeight = dp(48); stateListAnimator = null
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minHeight = dp(44); stateListAnimator = null
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
@@ -135,8 +139,8 @@ class MainActivity : Activity() {
         }
     private fun bigBtn(text: String, onClick: () -> Unit): Button =
         btn(text, true, onClick).apply {
-            textSize = 20f; minHeight = dp(72)
-            setPadding(dp(12), dp(16), dp(12), dp(16))
+            textSize = 17f; minHeight = dp(58)
+            setPadding(dp(10), dp(12), dp(10), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
@@ -162,11 +166,11 @@ class MainActivity : Activity() {
         options.forEach { opt ->
             val sel = opt == selectedValue
             val chip = TextView(this).apply {
-                text = opt; textSize = 13f; gravity = Gravity.CENTER
+                text = opt; textSize = 12f; gravity = Gravity.CENTER
                 setTextColor(if (sel) Color.WHITE else INK)
-                if (sel) setTypeface(typeface, Typeface.BOLD)
+                if (sel) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 background = roundBg(if (sel) TEAL else CARD, 18, if (sel) null else BORDER)
-                setPadding(dp(14), dp(8), dp(14), dp(8)); minHeight = dp(36)
+                setPadding(dp(11), dp(6), dp(11), dp(6)); minHeight = dp(34)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = dp(8); bottomMargin = dp(8) }
@@ -188,9 +192,9 @@ class MainActivity : Activity() {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         wrap.addView(tv(label, 12f, MUTED, true))
         val et = EditText(this).apply {
-            setText(value); this.hint = hint; textSize = 15f; setTextColor(INK)
+            setText(value); this.hint = hint; textSize = 13.5f; setTextColor(INK)
             background = roundBg(CARD, 12, BORDER)
-            setPadding(dp(12), dp(10), dp(12), dp(10)); minHeight = dp(48)
+            setPadding(dp(10), dp(8), dp(10), dp(8)); minHeight = dp(44)
             if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -226,10 +230,10 @@ class MainActivity : Activity() {
             setPadding(0, dp(4), 0, dp(14))
         }
         val tile = TextView(this).apply {
-            text = "X"; textSize = 20f; gravity = Gravity.CENTER
-            setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+            text = "X"; textSize = 16f; gravity = Gravity.CENTER
+            setTextColor(Color.WHITE); typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             background = roundBg(TEAL, 12)
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
         }
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(10), 0, 0, 0)
@@ -246,10 +250,10 @@ class MainActivity : Activity() {
     private fun bannerView(): View? {
         val b = banner ?: return null
         return TextView(this).apply {
-            text = b; textSize = 13f
+            text = b; textSize = 12f
             setTextColor(if (bannerError) RED else TEAL)
             background = roundBg(if (bannerError) Color.parseColor(if (dark) "#3A1D1A" else "#FEF3F2") else TEAL_SOFT, 14)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
@@ -263,10 +267,16 @@ class MainActivity : Activity() {
 
     // ---------- shell ----------
     private fun render() {
+        // Preserve scroll: remember where the outgoing screen was scrolled to,
+        // so chip/toggle/theme clicks (which re-render) never jump to top.
+        val prevScreen = renderedScreen
+        activeScroll?.let { sv -> prevScreen?.let { scrollPositions[it] = sv.scrollY } }
+        val sameScreen = prevScreen == screen
         saveSaved()
         val root = FrameLayout(this).apply { setBackgroundColor(BG) }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
+            setOnScrollChangeListener { _, _, y, _, _ -> scrollPositions[screen] = y }
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
@@ -274,7 +284,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             // top clears the status bar, bottom (96dp + nav inset) clears the
             // floating bottom nav so the Scan button is never under it
-            setPadding(dp(16), dp(16) + statusInset, dp(16), dp(96) + navInset)
+            setPadding(dp(14), dp(12) + statusInset, dp(14), dp(88) + navInset)
         }
         col.addView(header())
         bannerView()?.let { col.addView(it) }
@@ -313,7 +323,7 @@ class MainActivity : Activity() {
             }
             if (top != statusInset || bottom != navInset) {
                 statusInset = top; navInset = bottom
-                col.setPadding(dp(16), dp(16) + statusInset, dp(16), dp(96) + navInset)
+                col.setPadding(dp(14), dp(12) + statusInset, dp(14), dp(88) + navInset)
                 (nav.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(12) + navInset
                 nav.requestLayout()
             }
@@ -321,8 +331,18 @@ class MainActivity : Activity() {
         }
         setContentView(root)
         root.requestApplyInsets()
-        col.alpha = 0f; col.translationY = dp(12).toFloat()
-        col.animate().alpha(1f).translationY(0f).setDuration(260).start()
+        activeScroll = scroll; renderedScreen = screen
+        val restoreY = scrollPositions[screen] ?: 0
+        if (restoreY > 0) {
+            // Restore after layout so content height is known; double-post
+            // covers banner/update-card height changes in the same frame.
+            scroll.post { scroll.scrollTo(0, restoreY)
+                scroll.post { if (scroll.scrollY != restoreY) scroll.scrollTo(0, restoreY) } }
+        }
+        if (!sameScreen) {
+            col.alpha = 0f; col.translationY = dp(8).toFloat()
+            col.animate().alpha(1f).translationY(0f).setDuration(220).start()
+        }
     }
     private fun updateCard(): View = card().apply {
         addView(tv("Update available: v$updateTag", 15f, INK, true))
@@ -344,7 +364,7 @@ class MainActivity : Activity() {
             background = roundBg(CARD, 32, BORDER)
             elevation = dp(8).toFloat()
             setPadding(dp(8), dp(6), dp(8), dp(6))
-            minimumHeight = dp(64)
+            minimumHeight = dp(56)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
             ).apply { leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(12) + navInset }
@@ -375,7 +395,7 @@ class MainActivity : Activity() {
             pill.addView(ImageView(this).apply {
                 setImageResource(icon)
                 setColorFilter(if (sel) TEAL else MUTED)
-                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                 }
             })
@@ -489,7 +509,7 @@ class MainActivity : Activity() {
                 val opt = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                     background = roundBg(if (sel) TEAL else CARD, 18, if (sel) null else BORDER)
-                    setPadding(dp(10), dp(14), dp(10), dp(14)); minimumHeight = dp(88)
+                    setPadding(dp(8), dp(10), dp(8), dp(10)); minimumHeight = dp(76)
                     layoutParams = LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         if (i == 0) rightMargin = dp(6) else leftMargin = dp(6)
@@ -889,7 +909,7 @@ class MainActivity : Activity() {
             })
             val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
             fun smallBtn(label: String, action: () -> Unit) = Button(this@MainActivity).apply {
-                text = label; textSize = 13f; isAllCaps = false; setTextColor(TEAL)
+                text = label; textSize = 12f; isAllCaps = false; setTextColor(TEAL)
                 background = roundBg(TEAL_SOFT, 18); minHeight = dp(44); stateListAnimator = null
                 setPadding(dp(6), dp(8), dp(6), dp(8))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1051,7 +1071,7 @@ class MainActivity : Activity() {
             val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
             listOf("System", "Light", "Dark").forEach { mode ->
                 row.addView(Button(this@MainActivity).apply {
-                    text = mode; textSize = 14f; isAllCaps = false; stateListAnimator = null
+                    text = mode; textSize = 13f; isAllCaps = false; stateListAnimator = null
                     setTextColor(if (themeMode == mode) Color.WHITE else INK)
                     background = roundBg(if (themeMode == mode) TEAL else CARD, 18,
                         if (themeMode == mode) null else BORDER)
