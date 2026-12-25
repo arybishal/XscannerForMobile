@@ -14,7 +14,7 @@ os.makedirs(B+'/classes'); os.makedirs(B+'/gen')
 run([BT+'/aapt2','compile','--dir',PROJ+'/app/src/main/res','-o',B+'/res.zip'])
 run([BT+'/aapt2','link','-o',B+'/linked.apk','-I',SDK+'/platforms/android-35/android.jar',
      '--manifest',PROJ+'/app/src/main/AndroidManifest.xml','--java',B+'/gen',
-     '--min-sdk-version','28','--target-sdk-version','35','--version-code','8','--version-name','0.1.7',B+'/res.zip'])
+     '--min-sdk-version','28','--target-sdk-version','35','--version-code','9','--version-name','0.1.8',B+'/res.zip'])
 run([JAVA_HOME+'/bin/javac','-classpath',SDK+'/platforms/android-35/android.jar','-d',B+'/classes',
      B+'/gen/com/bishalaryal/xscanner/R.java'])
 kt=glob.glob(PROJ+'/app/src/main/kotlin/**/*.kt',recursive=True)
@@ -33,7 +33,7 @@ run([BT+'/zipalign','-f','-p','4',B+'/unsigned.apk',B+'/aligned.apk'])
 props={}
 for line in open(PROJ+'/keys/key.properties'):
     if '=' in line: k,v=line.strip().split('=',1); props[k]=v
-out=HOME+'/workspace/XscannerForMobile-v0.1.7.apk'
+out=HOME+'/workspace/XscannerForMobile-v0.1.8.apk'
 run([BT+'/apksigner','sign','--ks',PROJ+'/keys/xscanner-release.jks','--ks-key-alias',props['keyAlias'],
      '--ks-pass','pass:'+props['storePassword'],'--key-pass','pass:'+props['keyPassword'],
      '--v1-signing-enabled','true','--v2-signing-enabled','true','--out',out,B+'/aligned.apk'])

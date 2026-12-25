@@ -14,6 +14,8 @@ import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -24,6 +26,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.*
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -31,7 +34,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.1.7"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.1.8"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -55,6 +58,24 @@ class MainActivity : Activity() {
     private var screen = Screen.HOME
     private val io = Executors.newFixedThreadPool(3)
 
+    // A scanner/printer the user has successfully connected to before.
+    // Persisted in Settings so it can be reconnected/removed, with an
+    // auto online/offline check and last-seen time.
+    private data class SavedScanner(
+        var ep: ScannerEndpoint, var lastUsed: Long = 0L, var lastSeen: Long = 0L,
+        var online: Boolean? = null, var statusText: String = "")
+    private val savedScanners = mutableListOf<SavedScanner>()
+    private val checkingSaved = mutableSetOf<String>()
+    private var lastSavedCheckAt = 0L
+    private val savedHandler = Handler(Looper.getMainLooper())
+    private val savedCheckRunnable = object : Runnable {
+        override fun run() {
+            checkSavedScanners()
+            savedHandler.postDelayed(this, 45_000L)  // periodic auto check
+        }
+    }
+    private fun savedKey(ep: ScannerEndpoint) = ep.host.trim().lowercase()
+
     private var endpoint: ScannerEndpoint? = null
     private var caps: Caps? = null
     private var status: ScannerStatusInfo? = null
@@ -68,6 +89,7 @@ class MainActivity : Activity() {
     // manual form state
     private var mHost = ""; private var mPort = "443"; private var mScheme = "https"
     private var mPath = "/eSCL"; private var mSelfSigned = false
+    private var manualOpen = false  // Manual connection starts collapsed
 
     // discovery
     private val discovered = mutableListOf<ScannerEndpoint>()
@@ -101,6 +123,8 @@ class MainActivity : Activity() {
         loadSaved()
         render()
         endpoint?.let { connect(it, silent = true) }  // remember last printer
+        checkSavedScanners()
+        savedHandler.postDelayed(savedCheckRunnable, 45_000L)
         if (!updateChecked) { updateChecked = true; checkUpdate(manual = false) }
     }
     override fun onResume() {
@@ -108,8 +132,9 @@ class MainActivity : Activity() {
         // Re-check in background if the app was away a while (not on every resume).
         if (updateChecked && System.currentTimeMillis() - lastUpdateCheckAt > 30 * 60 * 1000L)
             checkUpdate(manual = false)
+        if (System.currentTimeMillis() - lastSavedCheckAt > 20_000L) checkSavedScanners()
     }
-    override fun onDestroy() { stopDiscovery(); super.onDestroy() }
+    override fun onDestroy() { savedHandler.removeCallbacks(savedCheckRunnable); stopDiscovery(); super.onDestroy() }
     override fun onBackPressed() {
         if (screen != Screen.HOME) { screen = Screen.HOME; render() } else super.onBackPressed()
     }
@@ -458,9 +483,23 @@ class MainActivity : Activity() {
 
     private fun saveSaved() {
         val e = getSharedPreferences("xscanner", MODE_PRIVATE).edit()
-        endpoint?.let { e.putString("host", it.host).putInt("port", it.port)
-            .putString("scheme", it.scheme).putString("path", it.path)
-            .putString("name", it.name).putBoolean("selfSigned", it.allowSelfSigned) }
+        val ep0 = endpoint
+        if (ep0 != null) e.putString("host", ep0.host).putInt("port", ep0.port)
+            .putString("scheme", ep0.scheme).putString("path", ep0.path)
+            .putString("name", ep0.name).putBoolean("selfSigned", ep0.allowSelfSigned)
+        else listOf("host", "port", "scheme", "path", "name", "selfSigned")
+            .forEach { e.remove(it) }  // disconnect/remove must not resurrect on restart
+        val arr = JSONArray()
+        savedScanners.forEach { sv ->
+            arr.put(JSONObject()
+                .put("name", sv.ep.name).put("host", sv.ep.host).put("port", sv.ep.port)
+                .put("scheme", sv.ep.scheme).put("path", sv.ep.path)
+                .put("selfSigned", sv.ep.allowSelfSigned)
+                .put("lastUsed", sv.lastUsed).put("lastSeen", sv.lastSeen)
+                .put("online", sv.online ?: JSONObject.NULL)
+                .put("statusText", sv.statusText))
+        }
+        e.putString("savedScanners", arr.toString())
         e.putString("theme", themeMode)
         e.putString("source", choice.source).putInt("dpi", choice.dpi)
             .putString("color", choice.colorMode).putString("format", choice.format)
@@ -474,6 +513,27 @@ class MainActivity : Activity() {
                 pr.getInt("port", 443), pr.getString("scheme", "https") ?: "https",
                 pr.getString("path", "/eSCL") ?: "/eSCL", pr.getBoolean("selfSigned", true))
         }
+        savedScanners.clear()
+        try {
+            val arr = JSONArray(pr.getString("savedScanners", "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val host = o.optString("host"); if (host.isBlank()) continue
+                savedScanners.add(SavedScanner(
+                    ScannerEndpoint(o.optString("name", "Scanner"), host,
+                        o.optInt("port", 443), o.optString("scheme", "https"),
+                        o.optString("path", "/eSCL"), o.optBoolean("selfSigned", false)),
+                    o.optLong("lastUsed"), o.optLong("lastSeen"),
+                    if (o.isNull("online")) null else o.optBoolean("online"),
+                    o.optString("statusText")))
+            }
+        } catch (_: Exception) { /* corrupt list: start fresh, legacy below still migrates */ }
+        // Migrate the pre-v0.1.8 single remembered printer into the saved list.
+        endpoint?.let { ep ->
+            if (savedScanners.none { savedKey(it.ep) == savedKey(ep) })
+                savedScanners.add(SavedScanner(ep.copy()))
+        }
+        savedScanners.sortByDescending { it.lastUsed }
         themeMode = pr.getString("theme", "System") ?: "System"
         choice.source = pr.getString("source", "Flatbed") ?: "Flatbed"
         choice.dpi = pr.getInt("dpi", 300); choice.colorMode = pr.getString("color", "RGB24") ?: "RGB24"
@@ -481,6 +541,89 @@ class MainActivity : Activity() {
         choice.pageName = pr.getString("page", "A4") ?: "A4"
         choice.width300 = pr.getInt("w", 2480); choice.height300 = pr.getInt("h", 3508)
         choice.duplex = pr.getBoolean("duplex", false)
+    }
+
+    // ---------- Saved scanners ----------
+    private fun rememberScanner(ep: ScannerEndpoint, statusText: String = "") {
+        val now = System.currentTimeMillis()
+        val existing = savedScanners.firstOrNull { savedKey(it.ep) == savedKey(ep) }
+        if (existing == null) {
+            savedScanners.add(SavedScanner(ep.copy(), now, now, true, statusText))
+        } else {
+            existing.ep = ep.copy(); existing.lastUsed = now; existing.lastSeen = now
+            existing.online = true
+            if (statusText.isNotEmpty()) existing.statusText = statusText
+        }
+        savedScanners.sortByDescending { it.lastUsed }
+        saveSaved()
+    }
+    private fun markSeen(ep: ScannerEndpoint, statusText: String = "") {
+        val sv = savedScanners.firstOrNull { savedKey(it.ep) == savedKey(ep) } ?: return
+        sv.lastSeen = System.currentTimeMillis(); sv.online = true
+        if (statusText.isNotEmpty()) sv.statusText = statusText
+        saveSaved()
+    }
+    private fun removeSaved(sv: SavedScanner) {
+        AlertDialog.Builder(this)
+            .setTitle("Remove saved scanner?")
+            .setMessage("${sv.ep.name}\n${sv.ep.scheme}://${sv.ep.host}:${sv.ep.port}${sv.ep.path}\n\n" +
+                "It will be removed from this phone. You can add it again with Search Wi-Fi or Manual connection.")
+            .setPositiveButton("Remove") { _, _ ->
+                savedScanners.removeAll { savedKey(it.ep) == savedKey(sv.ep) }
+                if (endpoint?.let { savedKey(it) } == savedKey(sv.ep)) {
+                    endpoint = null; caps = null; status = null
+                }
+                saveSaved(); render(); toast("Saved scanner removed")
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+    // Auto online/offline check for every saved scanner (parallel, short
+    // timeouts). Runs on open, on resume, every 45s, entering Settings, and
+    // from the Refresh button. Silent: no banner, no scroll jump.
+    private fun checkSavedScanners(force: Boolean = false) {
+        if (savedScanners.isEmpty() || scanning) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSavedCheckAt < 10_000L) return
+        lastSavedCheckAt = now
+        val targets = savedScanners.map { it.ep.copy() }
+        targets.forEach { checkingSaved.add(savedKey(it)) }
+        if (screen == Screen.SETTINGS) render()
+        targets.forEach { ep ->
+            io.execute {
+                var online = false; var stText = ""
+                try {
+                    val st = Escl.status(ep, 2500, 3500)
+                    online = true; stText = st.human()
+                } catch (_: Exception) {
+                    try { Escl.capabilities(ep, 2500, 3500); online = true }
+                    catch (_: Exception) { online = false }
+                }
+                runOnUiThread {
+                    checkingSaved.remove(savedKey(ep))
+                    savedScanners.firstOrNull { savedKey(it.ep) == savedKey(ep) }?.let { sv ->
+                        sv.online = online
+                        if (online) {
+                            sv.lastSeen = System.currentTimeMillis()
+                            if (stText.isNotEmpty()) sv.statusText = stText
+                        }
+                    }
+                    saveSaved()
+                    // Re-render once when all checks finish (not per scanner),
+                    // so typing in the manual form is not disturbed repeatedly.
+                    if (checkingSaved.isEmpty() && screen == Screen.SETTINGS && !busy) render()
+                }
+            }
+        }
+    }
+    private fun agoText(t: Long): String {
+        if (t <= 0L) return "not checked yet"
+        val mins = (System.currentTimeMillis() - t) / 60_000L
+        return when {
+            mins < 1 -> "just now"
+            mins < 60 -> "$mins min ago"
+            mins < 60 * 24 -> "${mins / 60} h ago"
+            else -> Store.humanTime(t)
+        }
     }
 
     // ---------- Home ----------
@@ -608,6 +751,81 @@ class MainActivity : Activity() {
 
     // Printer/scanner setup lives in Settings only.
     private fun setupCards(col: LinearLayout) {
+        col.addView(card().apply {
+            addView(tv("Saved scanners / printers", 15f, INK, true))
+            addView(tv("Every scanner you have connected to before. Tap one to connect. " +
+                "Online/offline is checked automatically.", 13f, MUTED)
+                .apply { setPadding(0, dp(4), 0, 0) })
+            if (savedScanners.isEmpty())
+                addView(tv("No saved scanners yet. Connect once below and it will be saved here.",
+                    13f, MUTED).apply { setPadding(0, dp(8), 0, 0) })
+            savedScanners.forEach { sv ->
+                val ep = sv.ep
+                val isCurrent = endpoint?.let { savedKey(it) } == savedKey(ep) && caps != null
+                val checking = checkingSaved.contains(savedKey(ep))
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundBg(CARD, 14, if (isCurrent) TEAL else BORDER)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                    setOnClickListener { pressAnim(this); if (!isCurrent) connect(ep.copy()) }
+                }
+                val titleRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                }
+                val dotColor = when {
+                    checking -> AMBER
+                    sv.online == true -> Color.parseColor(if (dark) "#4ADE80" else "#12805C")
+                    sv.online == false -> RED
+                    else -> MUTED
+                }
+                titleRow.addView(TextView(this@MainActivity).apply {
+                    text = "\u25CF"; textSize = 12f; setTextColor(dotColor)
+                    setPadding(0, 0, dp(8), 0)
+                })
+                titleRow.addView(tv(ep.name, 15f, INK, true).apply {
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                titleRow.addView(tv(when {
+                    isCurrent -> "Connected"
+                    checking -> "Checking\u2026"
+                    sv.online == true -> "Online"
+                    sv.online == false -> "Offline"
+                    else -> "Unknown"
+                }, 12f, dotColor, true))
+                row.addView(titleRow)
+                row.addView(tv("${ep.scheme}://${ep.host}:${ep.port}${ep.path}", 12f, MUTED)
+                    .apply { setPadding(dp(20), dp(2), 0, 0) })
+                val meta = mutableListOf<String>()
+                if (sv.statusText.isNotEmpty() && sv.online == true) meta.add(sv.statusText)
+                meta.add("Last seen: " + agoText(sv.lastSeen))
+                if (sv.lastUsed > 0) meta.add("Last used: " + agoText(sv.lastUsed))
+                row.addView(tv(meta.joinToString(" \u00B7 "), 12f, MUTED)
+                    .apply { setPadding(dp(20), dp(2), 0, 0) })
+                val btnRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                btnRow.addView(btn(if (isCurrent) "Connected" else "Connect", !isCurrent) {
+                    if (!isCurrent) connect(ep.copy())
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        topMargin = dp(8); rightMargin = dp(8) }
+                })
+                btnRow.addView(btn("Remove", false) { removeSaved(sv) }.apply {
+                    setTextColor(RED)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(8) }
+                })
+                row.addView(btnRow)
+                addView(row)
+            }
+            if (savedScanners.isNotEmpty())
+                addView(btn("Refresh online status", false) { checkSavedScanners(force = true) })
+        })
         endpoint?.let { ep ->
             col.addView(card().apply {
                 addView(tv("Connected printer / scanner", 15f, INK, true))
@@ -645,9 +863,26 @@ class MainActivity : Activity() {
             }
         })
         col.addView(card().apply {
-            addView(tv("Manual connection", 16f, INK, true))
-            addView(tv("Use the printer IP from its panel or your router list.", 13f, MUTED)
-                .apply { setPadding(0, 0, 0, dp(10)) })
+            // Collapsed by default: one compact tappable row, expands on tap.
+            val head = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(44)
+                setOnClickListener { pressAnim(this); manualOpen = !manualOpen; render() }
+            }
+            val headTexts = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            headTexts.addView(tv("Manual connection", 15f, INK, true))
+            headTexts.addView(tv(if (manualOpen)
+                "Use the printer IP from its panel or your router list."
+                else "Connect by IP address \u00B7 tap to expand", 12f, MUTED))
+            head.addView(headTexts)
+            head.addView(tv(if (manualOpen) "\u25B2" else "\u25BC", 14f, TEAL, true)
+                .apply { setPadding(dp(10), 0, dp(2), 0) })
+            addView(head)
+            if (!manualOpen) return@apply
             addView(field("IP address or hostname", mHost, "192.168.1.50") { mHost = it })
             addView(field("Port", mPort, "443", numeric = true) { mPort = it })
             addView(tv("Connection", 12f, MUTED, true))
@@ -709,6 +944,7 @@ class MainActivity : Activity() {
                     val a4 = sizes.firstOrNull { it.first == "A4" } ?: sizes.first()
                     choice.pageName = a4.first; choice.width300 = a4.second; choice.height300 = a4.third
                     if (ep.name == "Scanner" && c.makeModel.isNotEmpty()) ep.name = c.makeModel
+                    rememberScanner(ep, s?.human() ?: "")
                     if (silent) { render(); return@runOnUiThread }
                     screen = Screen.SCANNER
                     showBanner("Connected. ${c.sources().joinToString(" + ")}" +
@@ -717,6 +953,8 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread { busy = false
+                    savedScanners.firstOrNull { savedKey(it.ep) == savedKey(ep) }
+                        ?.let { it.online = false; saveSaved() }
                     if (silent) showBanner("Last printer ${ep.host} is offline or asleep. " +
                         "Wake it, check Wi-Fi, or set up again in Settings.", true)
                     else showBanner(e.message ?: "Connection failed.", true) }
@@ -728,9 +966,12 @@ class MainActivity : Activity() {
         io.execute {
             try {
                 val s = Escl.status(ep)
-                runOnUiThread { status = s; render() }
+                runOnUiThread { status = s; markSeen(ep, s.human()); render() }
             } catch (e: Exception) {
-                runOnUiThread { showBanner(e.message ?: "Status failed.", true) }
+                runOnUiThread {
+                    savedScanners.firstOrNull { savedKey(it.ep) == savedKey(ep) }
+                        ?.let { it.online = false; saveSaved() }
+                    showBanner(e.message ?: "Status failed.", true) }
             }
         }
     }
@@ -1268,7 +1509,10 @@ class MainActivity : Activity() {
 
     // ---------- Settings + updater ----------
     private fun settingsScreen(col: LinearLayout) {
-        setupCards(col)
+        // Auto-check saved scanners when Settings is opened (throttled inside;
+        // posted so it never re-renders mid-render).
+        if (System.currentTimeMillis() - lastSavedCheckAt > 20_000L)
+            savedHandler.post { checkSavedScanners() }
         col.addView(card().apply {
             addView(tv("Theme", 15f, INK, true))
             val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1286,25 +1530,7 @@ class MainActivity : Activity() {
             }
             addView(row)
         })
-        col.addView(card().apply {
-            addView(tv("Scanner diagnostic", 15f, INK, true))
-            addView(tv("If scanning fails, copy or share this log. It contains the scanner " +
-                "capabilities, exact scan request XML and scanner reply. It may contain your " +
-                "scanner IP and serial number — share only with someone you trust.", 13f, MUTED))
-            addView(btn("Copy diagnostic log", false) {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("Xscanner diagnostic", Diag.text()))
-                toast("Diagnostic log copied")
-            })
-            addView(btn("Share diagnostic log", false) {
-                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "Xscanner diagnostic log")
-                    putExtra(Intent.EXTRA_TEXT, Diag.text())
-                }, "Share diagnostic log"))
-            })
-            addView(btn("Clear diagnostic log", false) { Diag.clear(); toast("Diagnostic log cleared") })
-        })
+        setupCards(col)
         col.addView(card().apply {
             addView(tv("App", 15f, INK, true))
             addView(tv("Xscanner For Mobile v$VERSION", 13f, MUTED))
@@ -1334,6 +1560,25 @@ class MainActivity : Activity() {
             addView(btn("Clear current document", false) {
                 pages.forEach { File(it.file).delete() }; pages.clear(); saveRender(); toast("Document cleared")
             })
+        })
+        col.addView(card().apply {
+            addView(tv("Scanner diagnostic", 15f, INK, true))
+            addView(tv("If scanning fails, copy or share this log. It contains the scanner " +
+                "capabilities, exact scan request XML and scanner reply. It may contain your " +
+                "scanner IP and serial number — share only with someone you trust.", 13f, MUTED))
+            addView(btn("Copy diagnostic log", false) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Xscanner diagnostic", Diag.text()))
+                toast("Diagnostic log copied")
+            })
+            addView(btn("Share diagnostic log", false) {
+                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Xscanner diagnostic log")
+                    putExtra(Intent.EXTRA_TEXT, Diag.text())
+                }, "Share diagnostic log"))
+            })
+            addView(btn("Clear diagnostic log", false) { Diag.clear(); toast("Diagnostic log cleared") })
         })
     }
     private fun checkUpdate(manual: Boolean) {

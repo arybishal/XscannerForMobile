@@ -122,7 +122,8 @@ object Diag {
 object Escl {
     @Volatile var cancelRequested = false
 
-    private fun open(ep: ScannerEndpoint, urlStr: String, method: String): HttpURLConnection {
+    private fun open(ep: ScannerEndpoint, urlStr: String, method: String,
+                     connectTimeoutMs: Int = 8000, readTimeoutMs: Int = 30000): HttpURLConnection {
         val conn = URL(urlStr).openConnection() as HttpURLConnection
         if (conn is HttpsURLConnection && ep.allowSelfSigned) {
             // Only when the user explicitly enabled it for their own LAN scanner,
@@ -137,8 +138,8 @@ object Escl {
             conn.hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
         }
         conn.requestMethod = method
-        conn.connectTimeout = 8000
-        conn.readTimeout = 30000
+        conn.connectTimeout = connectTimeoutMs
+        conn.readTimeout = readTimeoutMs
         conn.setRequestProperty("Accept", "text/xml, application/xml, image/jpeg, image/png, application/pdf")
         conn.instanceFollowRedirects = true
         return conn
@@ -164,9 +165,10 @@ object Escl {
         else -> EsclException("$what failed (HTTP $code).")
     }
 
-    fun getXml(ep: ScannerEndpoint, suffix: String): String {
+    fun getXml(ep: ScannerEndpoint, suffix: String,
+               connectTimeoutMs: Int = 8000, readTimeoutMs: Int = 30000): String {
         try {
-            val conn = open(ep, ep.base() + suffix, "GET")
+            val conn = open(ep, ep.base() + suffix, "GET", connectTimeoutMs, readTimeoutMs)
             val code = conn.responseCode
             Diag.add("GET ${ep.base()}$suffix -> HTTP $code")
             if (code !in 200..299) throw httpError(code, "GET $suffix")
@@ -176,8 +178,9 @@ object Escl {
         } catch (e: Exception) { throw friendly(e, ep) }
     }
 
-    fun capabilities(ep: ScannerEndpoint): Caps {
-        val xml = getXml(ep, "/ScannerCapabilities")
+    fun capabilities(ep: ScannerEndpoint, connectTimeoutMs: Int = 8000,
+                     readTimeoutMs: Int = 30000): Caps {
+        val xml = getXml(ep, "/ScannerCapabilities", connectTimeoutMs, readTimeoutMs)
         val caps = Caps(); caps.rawXml = xml
         var section = ""
         parse(xml) { tag, text ->
@@ -212,8 +215,9 @@ object Escl {
         return caps
     }
 
-    fun status(ep: ScannerEndpoint): ScannerStatusInfo {
-        val xml = getXml(ep, "/ScannerStatus")
+    fun status(ep: ScannerEndpoint, connectTimeoutMs: Int = 8000,
+               readTimeoutMs: Int = 30000): ScannerStatusInfo {
+        val xml = getXml(ep, "/ScannerStatus", connectTimeoutMs, readTimeoutMs)
         val st = ScannerStatusInfo()
         parse(xml) { tag, text ->
             when (tag) {
