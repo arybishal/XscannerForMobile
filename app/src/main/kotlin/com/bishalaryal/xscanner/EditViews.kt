@@ -9,7 +9,9 @@ import android.graphics.RectF
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.animation.ValueAnimator
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.widget.ScrollView
 import kotlin.math.max
 import kotlin.math.min
@@ -60,12 +62,45 @@ class EditorView(ctx: Context, private val accent: Int,
         color = hintColor; textSize = 13f * density; textAlign = Paint.Align.CENTER
     }
 
-    fun setBitmap(b: Bitmap) { bmp = b; invalidate() }
-    fun resetZoom() { zoom = 1f; offX = 0f; offY = 0f; invalidate() }
+    private var fade = 1f
+    private var zoomAnimator: ValueAnimator? = null
+    fun setBitmap(b: Bitmap) {
+        val first = bmp == null
+        bmp = b
+        if (first && ValueAnimator.areAnimatorsEnabled()) {
+            // Page fades in smoothly instead of popping when decoded.
+            fade = 0f
+            ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 260; interpolator = DecelerateInterpolator(1.6f)
+                addUpdateListener { fade = it.animatedValue as Float; invalidate() }
+            }.start()
+        } else fade = 1f
+        invalidate()
+    }
+    /** Glide zoom/pan to a target (double-tap, Reset zoom). */
+    private fun animateZoomTo(targetZoom: Float, targetX: Float, targetY: Float) {
+        zoomAnimator?.cancel()
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            zoom = targetZoom; offX = targetX; offY = targetY; invalidate(); return
+        }
+        val z0 = zoom; val x0 = offX; val y0 = offY
+        zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 280; interpolator = DecelerateInterpolator(1.7f)
+            addUpdateListener {
+                val f = it.animatedFraction
+                zoom = z0 + (targetZoom - z0) * f
+                offX = x0 + (targetX - x0) * f
+                offY = y0 + (targetY - y0) * f
+                invalidate()
+            }
+        }.also { it.start() }
+    }
+    fun resetZoom() = animateZoomTo(1f, 0f, 0f)
 
     private val scaler = ScaleGestureDetector(ctx,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
+                zoomAnimator?.cancel()
                 val old = zoom
                 zoom = (zoom * d.scaleFactor).coerceIn(1f, 6f)
                 if (zoom == 1f) { offX = 0f; offY = 0f }
@@ -84,11 +119,10 @@ class EditorView(ctx: Context, private val accent: Int,
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (zoom > 1f) resetZoom()
                 else {
-                    zoom = 2.5f
+                    val z = 2.5f
                     val cx = width / 2f; val cy = height / 2f
-                    offX = e.x - cx - (e.x - cx) * zoom
-                    offY = e.y - cy - (e.y - cy) * zoom
-                    invalidate()
+                    animateZoomTo(z, e.x - cx - (e.x - cx) * z,
+                        e.y - cy - (e.y - cy) * z)
                 }
                 return true
             }
@@ -125,6 +159,7 @@ class EditorView(ctx: Context, private val accent: Int,
             canvas.drawText("Loading page\u2026", width / 2f, height / 2f, hintPaint)
             return
         }
+        imgPaint.alpha = (fade * 255).toInt().coerceIn(0, 255)
         canvas.drawBitmap(b, null, img, imgPaint)
         val c = cropRect(img)
         // dim outside crop (clipped to the visible canvas)
@@ -240,6 +275,10 @@ class EditorView(ctx: Context, private val accent: Int,
             }
         }
         return true
+    }
+    override fun onDetachedFromWindow() {
+        zoomAnimator?.cancel(); zoomAnimator = null
+        super.onDetachedFromWindow()
     }
     override fun performClick(): Boolean { super.performClick(); return true }
 }

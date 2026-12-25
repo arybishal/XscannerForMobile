@@ -14,14 +14,26 @@ import java.io.FileNotFoundException
 class ShareProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
     private fun fileFor(uri: Uri): File {
+        // Only plain file names this app created, only from its own
+        // shared/exports/cache dirs. Reject separators and ".." so a
+        // crafted URI can never walk out of those directories, even if a
+        // grant was handed to another app.
         val name = uri.lastPathSegment ?: throw FileNotFoundException("no name")
+        if (name.isBlank() || name.contains('/') || name.contains('\\') ||
+            name == "." || name == ".." ||
+            !name.lowercase().let { it.endsWith(".pdf") || it.endsWith(".jpg") ||
+                it.endsWith(".jpeg") || it.endsWith(".png") || it.endsWith(".apk") })
+            throw FileNotFoundException(name)
         val ctx = context!!
-        val candidates = listOf(
-            File(ctx.cacheDir, "shared/$name"),
-            File(ctx.filesDir, "exports/$name"),
-            File(ctx.cacheDir, name)
-        )
-        return candidates.firstOrNull { it.exists() } ?: throw FileNotFoundException(name)
+        val dirs = listOf(File(ctx.cacheDir, "shared"),
+            File(ctx.filesDir, "exports"), ctx.cacheDir)
+        for (dir in dirs) {
+            val f = File(dir, name)
+            val canonDir = dir.canonicalPath
+            val canon = f.canonicalPath
+            if (canon.startsWith(canonDir + File.separator) && f.isFile) return f
+        }
+        throw FileNotFoundException(name)
     }
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
         ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.MODE_READ_ONLY)

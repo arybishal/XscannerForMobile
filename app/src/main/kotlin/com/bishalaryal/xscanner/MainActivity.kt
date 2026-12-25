@@ -26,6 +26,7 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.view.DragEvent
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -36,10 +37,11 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.2.1"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.2.2"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -121,6 +123,8 @@ class MainActivity : Activity() {
     private var shownBitmaps = mutableListOf<Bitmap>()
     private var updateChecked = false
     private var updateTag = ""; private var updateUrl = ""; private var updateNotes = ""
+    private var updateDigest = ""  // sha256 from GitHub asset, verified before install
+    private var prevNavIndex = 0  // for sliding nav indicator animation
     private var updateDismissed = false
     private var updatePopupShownFor = ""
     private var lastUpdateCheckAt = 0L
@@ -240,9 +244,13 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(12) }
         }
     /** Compact equal-width action button for editor action rows. */
-    private fun smallBtn(label: String, action: () -> Unit) = Button(this).apply {
-        text = label; textSize = 12f; isAllCaps = false; setTextColor(TEAL)
-        background = roundBg(TEAL_SOFT, 18); minHeight = dp(44); stateListAnimator = null
+    private fun smallBtn(label: String, destructive: Boolean = false,
+                         action: () -> Unit) = Button(this).apply {
+        text = label; textSize = 12f; isAllCaps = false
+        setTextColor(if (destructive) RED else TEAL)
+        background = roundBg(if (destructive)
+            Color.parseColor(if (dark) "#3A1D1A" else "#FEF3F2") else TEAL_SOFT, 18)
+        minHeight = dp(44); stateListAnimator = null
         setPadding(dp(6), dp(8), dp(6), dp(8))
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             .apply { rightMargin = dp(6); topMargin = dp(8) }
@@ -564,9 +572,19 @@ class MainActivity : Activity() {
             scroll.post { scroll.scrollTo(0, restoreY)
                 scroll.post { if (scroll.scrollY != restoreY) scroll.scrollTo(0, restoreY) } }
         }
-        if (!sameScreen) {
-            col.alpha = 0f; col.translationY = dp(8).toFloat()
-            col.animate().alpha(1f).translationY(0f).setDuration(220).start()
+        if (!sameScreen && !reducedMotion()) {
+            // Slide in from the side the new tab sits on (nav order), with
+            // a soft fade. Same-screen re-renders never animate, so chips,
+            // sliders and typing stay perfectly still.
+            val order = Screen.values().toList()
+            val dir = if (prevScreen == null ||
+                order.indexOf(screen) >= order.indexOf(prevScreen)) 1 else -1
+            col.alpha = 0f
+            col.translationX = dp(56).toFloat() * dir
+            col.translationY = dp(4).toFloat()
+            col.animate().alpha(1f).translationX(0f).translationY(0f)
+                .setDuration(300)
+                .setInterpolator(DecelerateInterpolator(1.6f)).start()
         }
     }
     private fun updateNotesText(): String = updateNotes.lineSequence()
@@ -607,16 +625,6 @@ class MainActivity : Activity() {
             .show()
     }
     private fun bottomNav(): View {
-        val nav = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = roundBg(CARD, 32, BORDER)
-            elevation = dp(8).toFloat()
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            minimumHeight = dp(56)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
-            ).apply { leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(12) + navInset }
-        }
         val items = listOf(
             Triple(Screen.HOME, R.drawable.ic_home, "Home"),
             Triple(Screen.SCANNER, R.drawable.ic_scanner, "Scanner"),
@@ -624,30 +632,134 @@ class MainActivity : Activity() {
             Triple(Screen.HISTORY, R.drawable.ic_history, "History"),
             Triple(Screen.SETTINGS, R.drawable.ic_settings, "Settings")
         )
-        items.forEach { (scr, icon, label) ->
+        val selIndex = items.indexOfFirst { it.first == screen }.coerceAtLeast(0)
+        // Outer frame holds a sliding indicator pill behind the cells. The
+        // indicator glides from the previous tab to the new one, follows
+        // the finger during a swipe across the nav, and snaps to the
+        // nearest tab on release (switching screens if it changed).
+        val nav = FrameLayout(this).apply {
+            background = roundBg(CARD, 32, BORDER)
+            elevation = dp(8).toFloat()
+            minimumHeight = dp(56)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
+            ).apply { leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(12) + navInset }
+        }
+        val indicator = View(this).apply {
+            background = roundBg(TEAL_SOFT, 24)
+            layoutParams = FrameLayout.LayoutParams(dp(48), dp(44), Gravity.CENTER_VERTICAL)
+        }
+        nav.addView(indicator)
+        val cells = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            minimumHeight = dp(56)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        nav.addView(cells)
+        fun cellWidth(): Float =
+            if (nav.width > 0) (nav.width - dp(16)).toFloat() / items.size else 0f
+        fun indicatorX(index: Int): Float =
+            dp(8) + index * cellWidth() + dp(4)
+        fun placeIndicator(index: Int, animate: Boolean) {
+            nav.post {
+                val cw = cellWidth(); if (cw <= 0f) return@post
+                val lp = indicator.layoutParams as FrameLayout.LayoutParams
+                lp.width = (cw - dp(8)).toInt().coerceAtLeast(dp(40))
+                lp.height = dp(44)
+                indicator.layoutParams = lp
+                val target = indicatorX(index)
+                if (animate && !reducedMotion() && prevNavIndex != index) {
+                    indicator.translationX = indicatorX(prevNavIndex)
+                    indicator.animate().translationX(target).setDuration(320)
+                        .setInterpolator(DecelerateInterpolator(1.8f)).start()
+                } else {
+                    indicator.animate().cancel()
+                    indicator.translationX = target
+                }
+                prevNavIndex = index
+            }
+        }
+        items.forEachIndexed { index, (scr, icon, label) ->
             val sel = screen == scr
-            // Equal-weight outer cell; the selected pill is an inner container
-            // inset by 4dp so it can never overflow the nav or clip the label.
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                contentDescription = label
                 setOnClickListener { pressAnim(this); screen = scr; render() }
             }
-            val pill = LinearLayout(this).apply {
+            // Swipe across the nav: indicator follows the finger, release
+            // snaps to the nearest tab. A plain tap still clicks normally.
+            var downX = 0f; var downY = 0f; var swiping = false
+            cell.setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = e.rawX; downY = e.rawY; swiping = false; false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = e.rawX - downX; val dy = e.rawY - downY
+                        if (!swiping && kotlin.math.abs(dx) > dp(14) &&
+                            kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.4f) {
+                            swiping = true
+                            indicator.animate().cancel()
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        if (swiping) {
+                            val cw = cellWidth()
+                            if (cw > 0f) {
+                                val minX = indicatorX(0)
+                                val maxX = indicatorX(items.lastIndex)
+                                indicator.translationX =
+                                    (indicatorX(selIndex) + dx).coerceIn(minX, maxX)
+                            }
+                            true
+                        } else false
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (swiping) {
+                            swiping = false
+                            val cw = cellWidth()
+                            val nearest = if (cw > 0f)
+                                ((indicator.translationX - dp(8) - dp(4)) / cw)
+                                    .let { kotlin.math.round(it).toInt() }
+                                    .coerceIn(0, items.lastIndex) else selIndex
+                            if (e.actionMasked == MotionEvent.ACTION_UP &&
+                                nearest != selIndex) {
+                                screen = items[nearest].first; render()
+                            } else {
+                                // Snap back smoothly.
+                                if (reducedMotion()) indicator.translationX = indicatorX(selIndex)
+                                else indicator.animate()
+                                    .translationX(indicatorX(selIndex))
+                                    .setDuration(240)
+                                    .setInterpolator(DecelerateInterpolator(1.8f)).start()
+                            }
+                            true
+                        } else false
+                    }
+                    else -> false
+                }
+            }
+            val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                background = if (sel) roundBg(TEAL_SOFT, 24) else null
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
                 ).apply { leftMargin = dp(4); rightMargin = dp(4); topMargin = dp(2); bottomMargin = dp(2) }
             }
-            pill.addView(ImageView(this).apply {
+            inner.addView(ImageView(this).apply {
                 setImageResource(icon)
                 setColorFilter(if (sel) TEAL else MUTED)
                 layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                 }
+                if (sel && !reducedMotion()) {
+                    scaleX = 0.82f; scaleY = 0.82f
+                    animate().scaleX(1f).scaleY(1f).setDuration(300)
+                        .setInterpolator(DecelerateInterpolator(1.8f)).start()
+                }
             })
-            pill.addView(tv(label, 11f, if (sel) TEAL else MUTED, sel).apply {
+            inner.addView(tv(label, 11f, if (sel) TEAL else MUTED, sel).apply {
                 gravity = Gravity.CENTER
                 setSingleLine(true)
                 includeFontPadding = false
@@ -655,9 +767,10 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { gravity = Gravity.CENTER_HORIZONTAL }
             })
-            cell.addView(pill)
-            nav.addView(cell)
+            cell.addView(inner)
+            cells.addView(cell)
         }
+        placeIndicator(selIndex, animate = true)
         return nav
     }
 
@@ -692,7 +805,7 @@ class MainActivity : Activity() {
         pr.getString("host", null)?.let { host ->
             endpoint = ScannerEndpoint(pr.getString("name", "Scanner") ?: "Scanner", host,
                 pr.getInt("port", 443), pr.getString("scheme", "https") ?: "https",
-                pr.getString("path", "/eSCL") ?: "/eSCL", pr.getBoolean("selfSigned", true))
+                pr.getString("path", "/eSCL") ?: "/eSCL", pr.getBoolean("selfSigned", false))
         }
         savedScanners.clear()
         try {
@@ -1098,9 +1211,25 @@ class MainActivity : Activity() {
             body.addView(toggleRow("Allow self-signed certificate",
                 "Only for your own scanner on your LAN, if https fails.", mSelfSigned) { mSelfSigned = it })
             body.addView(btn("Connect") {
-                if (mHost.isBlank()) { showBanner("Enter the scanner IP address first.", true); return@btn }
-                connect(ScannerEndpoint("Scanner", mHost.trim(), mPort.toIntOrNull() ?: 443,
-                    mScheme, mPath.ifBlank { "/eSCL" }, mSelfSigned))
+                val host = mHost.trim().trim('[', ']')
+                val port = mPort.toIntOrNull()
+                val path = mPath.ifBlank { "/eSCL" }.trim()
+                when {
+                    host.isBlank() ->
+                        showBanner("Enter the scanner IP address first.", true)
+                    host.any { it.isWhitespace() || it in "/@?#\\" } ->
+                        showBanner("That IP/hostname looks invalid. Enter only the address, e.g. 192.168.1.50.", true)
+                    port == null || port !in 1..65535 ->
+                        showBanner("Port must be a number from 1 to 65535.", true)
+                    !path.startsWith("/") || path.any { it.isWhitespace() } || ".." in path ->
+                        showBanner("eSCL path must start with / and contain no spaces, e.g. /eSCL.", true)
+                    mScheme == "http" && !Escl.isLocalHost(host) ->
+                        showBanner("For safety, plain http is only allowed to a scanner on your own Wi-Fi/LAN. Use https.", true)
+                    mSelfSigned && !Escl.isLocalHost(host) ->
+                        showBanner("For safety, self-signed certificates are only allowed for a scanner on your own Wi-Fi/LAN.", true)
+                    else -> connect(ScannerEndpoint("Scanner", host, port,
+                        mScheme, path, mSelfSigned))
+                }
             })
             addView(body)
         })
@@ -1185,7 +1314,29 @@ class MainActivity : Activity() {
                 runOnUiThread { busy = false
                     savedScanners.firstOrNull { savedKey(it.ep) == savedKey(ep) }
                         ?.let { it.online = false; saveSaved() }
-                    if (silent) showBanner("Last printer ${ep.host} is offline or asleep. " +
+                    val tls = (e.message ?: "").contains("TLS", true) ||
+                        (e.message ?: "").contains("certificate", true)
+                    if (!silent && tls && ep.scheme == "https" && !ep.allowSelfSigned &&
+                        Escl.isLocalHost(ep.host) && !isFinishing) {
+                        // Many LAN scanners use a self-signed certificate.
+                        // Trusting it is the user's explicit choice, never
+                        // automatic: ask once, remember only if he accepts.
+                        render()
+                        AlertDialog.Builder(this)
+                            .setTitle("Trust this scanner's certificate?")
+                            .setMessage("${ep.name} at ${ep.host}:${ep.port} uses a " +
+                                "self-signed certificate, common for home/office " +
+                                "scanners. Only accept if this is your own scanner " +
+                                "on your Wi-Fi. The choice is remembered for this " +
+                                "scanner; remove it in Settings to forget it.")
+                            .setPositiveButton("Trust & connect") { _, _ ->
+                                connect(ep.copy(allowSelfSigned = true))
+                            }
+                            .setNegativeButton("Cancel") { _, _ ->
+                                showBanner("Not connected. Certificate was not trusted.", true)
+                            }
+                            .show()
+                    } else if (silent) showBanner("Last printer ${ep.host} is offline or asleep. " +
                         "Wake it, check Wi-Fi, or set up again in Settings.", true)
                     else showBanner(e.message ?: "Connection failed.", true) }
             }
@@ -1432,7 +1583,7 @@ class MainActivity : Activity() {
                         else -> 4
                     }
                     val cand = ScannerEndpoint(model, host, i.port, scheme, path,
-                        allowSelfSigned = scheme == "https")
+                        allowSelfSigned = false)  // explicit user consent only, see connect()
                     val idx = discovered.indexOfFirst { it.host == host }
                     if (idx < 0) discovered.add(cand)
                     else if (rank(scheme, i.port) <
@@ -1609,7 +1760,7 @@ class MainActivity : Activity() {
                 smallBtn("Move right") {
                     if (selected < pages.lastIndex) { pages.removeAt(selected); pages.add(selected + 1, page); selected++; saveRender() }
                 },
-                smallBtn("Delete") {
+                smallBtn("Delete", destructive = true) {
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("Delete page ${selected + 1}?")
                         .setMessage("The scanned page file will be removed.")
@@ -1865,8 +2016,12 @@ class MainActivity : Activity() {
         col.addView(card().apply {
             addView(tv("App", 15f, INK, true))
             addView(tv("Xscanner For Mobile v$VERSION", 13f, MUTED))
-            addView(tv("Updates are checked on open from GitHub Releases. No account, no server, " +
-                "documents stay on this phone unless you share them.", 13f, MUTED))
+            addView(tv("Updates are checked on open from GitHub Releases and verified " +
+                "(checksum, app and version) before installing. No account, no server, " +
+                "documents stay on this phone unless you share them and are excluded " +
+                "from Android backup. Plain http and self-signed certificates are " +
+                "only allowed for a scanner on your own Wi-Fi/LAN, and self-signed " +
+                "trust always asks you first.", 13f, MUTED))
             addView(btn("Check for update") { checkUpdate(manual = true) })
         })
         col.addView(card().apply {
@@ -1927,15 +2082,26 @@ class MainActivity : Activity() {
                 val json = JSONObject(conn.inputStream.readBytes().toString(Charsets.UTF_8))
                 val tag = json.optString("tag_name").removePrefix("v")
                 val notes = json.optString("body")
-                var apkUrl = ""
+                var apkUrl = ""; var apkDigest = ""
                 val assets = json.optJSONArray("assets")
                 if (assets != null) for (i in 0 until assets.length()) {
                     val a = assets.getJSONObject(i)
-                    if (a.optString("name").endsWith(".apk")) apkUrl = a.optString("browser_download_url")
+                    val name = a.optString("name")
+                    if (name == "XscannerForMobile-v$tag.apk") {
+                        apkUrl = a.optString("browser_download_url")
+                        apkDigest = a.optString("digest").removePrefix("sha256:")
+                    }
                 }
+                // Only ever download from this project's GitHub releases.
+                val urlOk = try {
+                    val u = URL(apkUrl)
+                    u.protocol == "https" && u.host == "github.com" &&
+                        u.path.startsWith("/arybishal/XscannerForMobile/releases/download/")
+                } catch (_: Exception) { false }
+                if (!urlOk) apkUrl = ""
                 runOnUiThread {
                     if (tag.isNotEmpty() && isNewer(tag, VERSION) && apkUrl.isNotEmpty()) {
-                        updateTag = tag; updateUrl = apkUrl; updateNotes = notes
+                        updateTag = tag; updateUrl = apkUrl; updateNotes = notes; updateDigest = apkDigest
                         updateDismissed = false; render()
                         if (updatePopupShownFor != tag) {
                             updatePopupShownFor = tag; showUpdatePopup()
@@ -1967,8 +2133,11 @@ class MainActivity : Activity() {
         busy = true; busyProgress = 0; busyText = "Downloading update\u2026 0%"; render()
         io.execute {
             try {
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.instanceFollowRedirects = true
+                val start = URL(url)
+                if (start.protocol != "https" || start.host != "github.com")
+                    throw Exception("Update link was not from GitHub; stopped for safety.")
+                val conn = start.openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = true  // github.com -> signed CDN URL, https only
                 conn.connectTimeout = 15000; conn.readTimeout = 30000
                 val total = conn.contentLengthLong
                 val out = File(cacheDir, "XscannerForMobile-update.apk")
@@ -1979,6 +2148,8 @@ class MainActivity : Activity() {
                         while (true) {
                             val n = input.read(buf); if (n < 0) break
                             output.write(buf, 0, n); done += n
+                            if (done > 60L * 1024 * 1024)
+                                throw Exception("Update file was unexpectedly large; stopped for safety.")
                             val pct = if (total > 0) ((done * 100) / total).toInt() else -1
                             if (pct != lastPct) {
                                 lastPct = pct
@@ -1996,6 +2167,29 @@ class MainActivity : Activity() {
                             }
                         }
                     }
+                }
+                // Verify before the installer ever sees it: SHA-256 must
+                // match the GitHub release digest (when published), the
+                // package must be this app, and the version must be newer.
+                // Android also enforces the same signing key on update.
+                if (updateDigest.isNotEmpty()) {
+                    val md = MessageDigest.getInstance("SHA-256")
+                    out.inputStream().use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) { val n = input.read(buf); if (n < 0) break
+                            md.update(buf, 0, n) }
+                    }
+                    val got = md.digest().joinToString("") { "%02x".format(it) }
+                    if (!got.equals(updateDigest, true)) {
+                        out.delete()
+                        throw Exception("Update checksum did not match GitHub; file deleted for safety.")
+                    }
+                }
+                val info = packageManager.getPackageArchiveInfo(out.absolutePath, 0)
+                if (info == null || info.packageName != packageName ||
+                    !isNewer(info.versionName ?: "", VERSION)) {
+                    out.delete()
+                    throw Exception("Downloaded file was not a newer Xscanner update; file deleted for safety.")
                 }
                 runOnUiThread {
                     busy = false; busyProgress = -1; render()

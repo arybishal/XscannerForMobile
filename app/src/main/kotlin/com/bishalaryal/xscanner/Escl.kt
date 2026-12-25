@@ -122,9 +122,60 @@ object Diag {
 object Escl {
     @Volatile var cancelRequested = false
 
+    /** True for loopback / private / link-local / mDNS-style LAN hosts. */
+    fun isLocalHost(host: String): Boolean {
+        val h = host.trim().lowercase().trim('[', ']')
+        if (h == "localhost" || h.endsWith(".local") || h.endsWith(".lan") ||
+            h.endsWith(".home") || h.endsWith(".internal") || !h.contains('.'))
+            return true
+        if (h.contains(':'))  // IPv6 literal: loopback / link-local / ULA only
+            return h == "::1" || h.startsWith("fe80:") ||
+                h.startsWith("fc") || h.startsWith("fd")
+        val parts = h.split('.').map { it.toIntOrNull() }
+        if (parts.size == 4 && parts.all { it != null && it in 0..255 }) {
+            val a = parts[0]!!; val b = parts[1]!!
+            return a == 10 || a == 127 || (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) || (a == 169 && b == 254) ||
+                (a == 100 && b in 64..127)
+        }
+        return false
+    }
+
+    /** Read at most [max] bytes; a hostile/broken scanner cannot OOM us. */
+    private fun readLimited(input: InputStream, max: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf); if (n < 0) break
+            if (out.size() + n > max)
+                throw EsclException("Scanner reply was unexpectedly large and was stopped for safety.")
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /** A redirect/job address is only followed on the LAN, never downgraded. */
+    private fun safeTarget(ep: ScannerEndpoint, location: String?): String? {
+        if (location.isNullOrBlank()) return null
+        val u = try { URL(URL(ep.base() + "/"), location) } catch (_: Exception) { return null }
+        if (u.protocol != "http" && u.protocol != "https") return null
+        if (ep.scheme == "https" && u.protocol == "http") return null
+        if (!u.host.equals(ep.host, true) && !isLocalHost(u.host)) return null
+        if (u.userInfo != null) return null
+        return u.toString()
+    }
+
     private fun open(ep: ScannerEndpoint, urlStr: String, method: String,
                      connectTimeoutMs: Int = 8000, readTimeoutMs: Int = 30000): HttpURLConnection {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        // Cleartext is only for the user's own LAN scanner (many eSCL
+        // devices speak plain http). Never send scan data to a public
+        // http host, and never trust a self-signed cert off-LAN.
+        val u = URL(urlStr)
+        if (u.protocol == "http" && !isLocalHost(u.host))
+            throw EsclException("For safety, plain http is only allowed to a scanner on your own Wi-Fi/LAN. Use https for ${u.host}.")
+        if (ep.allowSelfSigned && !isLocalHost(u.host))
+            throw EsclException("For safety, self-signed certificates are only allowed for a scanner on your own Wi-Fi/LAN.")
+        val conn = u.openConnection() as HttpURLConnection
         if (conn is HttpsURLConnection && ep.allowSelfSigned) {
             // Only when the user explicitly enabled it for their own LAN scanner,
             // whose certificate is commonly self-signed. Off by default.
@@ -141,7 +192,7 @@ object Escl {
         conn.connectTimeout = connectTimeoutMs
         conn.readTimeout = readTimeoutMs
         conn.setRequestProperty("Accept", "text/xml, application/xml, image/jpeg, image/png, application/pdf")
-        conn.instanceFollowRedirects = true
+        conn.instanceFollowRedirects = false  // redirects validated manually (LAN only, no downgrade)
         return conn
     }
 
@@ -168,11 +219,20 @@ object Escl {
     fun getXml(ep: ScannerEndpoint, suffix: String,
                connectTimeoutMs: Int = 8000, readTimeoutMs: Int = 30000): String {
         try {
-            val conn = open(ep, ep.base() + suffix, "GET", connectTimeoutMs, readTimeoutMs)
-            val code = conn.responseCode
+            var url = ep.base() + suffix
+            var conn = open(ep, url, "GET", connectTimeoutMs, readTimeoutMs)
+            var code = conn.responseCode
+            var hops = 0
+            while (code in listOf(301, 302, 303, 307, 308) && hops < 3) {
+                val target = safeTarget(ep, conn.getHeaderField("Location"))
+                    ?: throw EsclException("Scanner tried to redirect to an unsafe address; stopped for safety.")
+                url = target; hops++
+                conn = open(ep, url, "GET", connectTimeoutMs, readTimeoutMs)
+                code = conn.responseCode
+            }
             Diag.add("GET ${ep.base()}$suffix -> HTTP $code")
             if (code !in 200..299) throw httpError(code, "GET $suffix")
-            val body = conn.inputStream.readBytes().toString(Charsets.UTF_8)
+            val body = readLimited(conn.inputStream, 2 * 1024 * 1024).toString(Charsets.UTF_8)
             if (suffix.contains("Capabilities")) Diag.add("--- ScannerCapabilities XML ---\n$body\n--- end capabilities ---")
             return body
         } catch (e: Exception) { throw friendly(e, ep) }
@@ -232,6 +292,8 @@ object Escl {
     private fun parse(xml: String, onTag: (String, String) -> Unit) {
         val parser = Xml.newPullParser()
         parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
+        try { parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false) }
+        catch (_: Exception) {}  // no DOCTYPE / external entities from scanner XML
         parser.setInput(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)), "UTF-8")
         var event = parser.eventType
         var current = ""
@@ -259,7 +321,11 @@ object Escl {
         val pwgInput = if (c.source == "ADF") "Feeder" else "Platen"
         val scanInput = if (c.source == "ADF") "Adf" else "Platen"
         val dpi = caps?.clampDpi(c.source, if (variant == 0) c.dpi else 300) ?: if (variant == 0) c.dpi else 300
-        val color = if (variant == 0) c.colorMode else
+        val safeColor = if (c.colorMode in listOf("RGB24", "Grayscale8", "BlackAndWhite1"))
+            c.colorMode else "RGB24"
+        val safeFormat = if (c.format in listOf("image/jpeg", "image/png", "application/pdf"))
+            c.format else "image/jpeg"
+        val color = if (variant == 0) safeColor else
             if (caps == null || caps.colorModes.contains("RGB24")) "RGB24" else caps.colorModes.first()
         var w = if (variant == 0) c.width300 else 2480
         var h = if (variant == 0) c.height300 else 3508
@@ -267,7 +333,8 @@ object Escl {
             if (caps.maxWidth300 > 0) w = minOf(w, caps.maxWidth300)
             if (caps.maxHeight300 > 0) h = minOf(h, caps.maxHeight300)
         }
-        val ver = if (variant == 3) "2.0" else (caps?.version?.ifBlank { "2.0" } ?: "2.0")
+        val rawVer = if (variant == 3) "2.0" else (caps?.version?.ifBlank { "2.0" } ?: "2.0")
+        val ver = if (rawVer.matches(Regex("[0-9]+(\\.[0-9]+)*"))) rawVer else "2.0"
         val head = """<?xml version="1.0" encoding="UTF-8"?>
 <scan:ScanSettings xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
   <pwg:Version>$ver</pwg:Version>"""
@@ -318,7 +385,7 @@ object Escl {
   <scan:ColorMode>$color</scan:ColorMode>
 </scan:ScanSettings>""" // HP M277 minimal
             else -> head + regionHp + """
-  <scan:DocumentFormatExt>${c.format}</scan:DocumentFormatExt>
+  <scan:DocumentFormatExt>$safeFormat</scan:DocumentFormatExt>
   <pwg:InputSource>$pwgInput</pwg:InputSource>
   <scan:XResolution>$dpi</scan:XResolution><scan:YResolution>$dpi</scan:YResolution>
   <scan:ColorMode>$color</scan:ColorMode>$duplex
@@ -327,8 +394,8 @@ object Escl {
     }
 
     private data class JobResult(val code: Int, val loc: String?, val body: String)
-    private fun postJob(ep: ScannerEndpoint, xml: String, variant: Int): JobResult {
-        val url = ep.base() + "/ScanJobs"
+    private fun postJob(ep: ScannerEndpoint, xml: String, variant: Int,
+                        url: String = ep.base() + "/ScanJobs", hops: Int = 0): JobResult {
         val conn = open(ep, url, "POST")
         conn.doOutput = true
         conn.setRequestProperty("Content-Type",
@@ -338,12 +405,21 @@ object Escl {
         conn.outputStream.use { it.write(xml.toByteArray(Charsets.UTF_8)) }
         val code = conn.responseCode
         val loc = conn.getHeaderField("Location")
-        val headers = conn.headerFields.entries.joinToString("\n") { "${it.key}: ${it.value.joinToString(",")}" }
+        val headers = conn.headerFields.entries.joinToString("\n") { (k, v) ->
+            if (k != null && (k.equals("Set-Cookie", true) ||
+                    k.equals("Authorization", true))) "$k: (redacted)"
+            else "$k: ${v.joinToString(",")}"
+        }
         val body = try {
             (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.readBytes()?.toString(Charsets.UTF_8)?.take(2000) ?: ""
+                ?.let { readLimited(it, 64 * 1024).toString(Charsets.UTF_8).take(2000) } ?: ""
         } catch (_: Exception) { "" }
         Diag.add("-> HTTP $code Location=$loc\n$headers\nBody: ${body.ifBlank { "(empty)" }}")
+        if ((code == 307 || code == 308) && hops < 3) {
+            val target = safeTarget(ep, loc)
+                ?: throw EsclException("Scanner tried to redirect the scan job to an unsafe address; stopped for safety.")
+            return postJob(ep, xml, variant, target, hops + 1)
+        }
         return JobResult(code, loc, body)
     }
 
@@ -368,9 +444,8 @@ object Escl {
                 "Open Settings > Scanner diagnostic and share the log.")
             val location = r.loc ?: throw EsclException(
                 "Scanner accepted the job but gave no job address. Share Settings > Scanner diagnostic log.")
-            jobUrl = if (location.startsWith("http")) location
-                     else "${ep.scheme}://${ep.host}:${ep.port}" +
-                          if (location.startsWith("/")) location else "/$location"
+            jobUrl = safeTarget(ep, location)
+                ?: throw EsclException("Scanner gave an unsafe job address; stopped for safety. Share Settings > Scanner diagnostic log.")
             Diag.add("Job URL: $jobUrl")
         } catch (e: Exception) { Diag.add("Scan error: ${e.message}"); throw friendly(e, ep) }
 
@@ -379,12 +454,19 @@ object Escl {
         try {
             while (!cancelRequested && System.currentTimeMillis() < deadline) {
                 onProgress(if (pages == 0) "Scanning… waiting for first page" else "Scanning… $pages page(s) received")
-                val conn = open(ep, jobUrl.trimEnd('/') + "/NextDocument", "GET")
+                var conn = open(ep, jobUrl.trimEnd('/') + "/NextDocument", "GET")
                 conn.readTimeout = 120000
-                val code = conn.responseCode
+                var code = conn.responseCode
+                var hops = 0
+                while (code in listOf(301, 302, 303, 307, 308) && hops < 3) {
+                    val target = safeTarget(ep, conn.getHeaderField("Location"))
+                        ?: throw EsclException("Scanner tried to redirect the page download to an unsafe address; stopped for safety.")
+                    conn = open(ep, target, "GET"); conn.readTimeout = 120000
+                    code = conn.responseCode; hops++
+                }
                 when {
                     code in 200..299 -> {
-                        val bytes = conn.inputStream.readBytes()
+                        val bytes = readLimited(conn.inputStream, 80 * 1024 * 1024)
                         if (bytes.isNotEmpty()) {
                             pages++
                             onPage(bytes, conn.contentType ?: choice.format)
