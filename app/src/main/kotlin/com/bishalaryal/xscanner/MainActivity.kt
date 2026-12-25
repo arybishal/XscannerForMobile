@@ -29,7 +29,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.1.5"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.1.6"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -691,6 +691,29 @@ class MainActivity : Activity() {
             }
         }
     }
+    // Pages "+" tile: scan another page into the SAME document, same printer/settings.
+    private fun scanAnotherPage() {
+        if (endpoint == null) {
+            showBanner("No scanner connected. Set up your printer in Settings first.", true)
+            screen = Screen.SETTINGS; render(); return
+        }
+        val sources = caps?.sources()?.ifEmpty { listOf(choice.source) } ?: listOf(choice.source)
+        if (sources.size <= 1) { startScan(); return }
+        val labels = sources.map { src ->
+            val name = if (src == "ADF") "ADF feeder (pages on top)" else "Flatbed glass (one page)"
+            if (src == choice.source) "$name  \u2022  current" else name
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Scan new page from")
+            .setMessage("Same printer and settings (${choice.dpi} DPI \u00b7 ${colorLabel(choice.colorMode)} \u00b7 ${choice.pageName}). " +
+                "New page(s) are added to this document (${pages.size} page(s) now).")
+            .setItems(labels) { _, which ->
+                choice.source = sources[which]
+                choice.dpi = caps?.clampDpi(choice.source, choice.dpi) ?: choice.dpi
+                saveSaved(); startScan()
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
     private fun startScan() {
         val ep = endpoint ?: run {
             showBanner("No scanner connected. Set up your printer in Settings first.", true)
@@ -749,7 +772,7 @@ class MainActivity : Activity() {
                     })
                 runOnUiThread {
                     busy = false; scanning = false; lastScanFailed = false; screen = Screen.EDIT
-                    showBanner("Scan complete: $n page(s) added (${pages.size} total). Edit and export below.")
+                    showBanner("Scan complete: $n page(s) added (${pages.size} total). Tap + to scan another page, or Export PDF.")
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -869,7 +892,8 @@ class MainActivity : Activity() {
             col.addView(card().apply {
                 addView(tv("No pages yet", 16f, INK, true))
                 addView(tv("Scan from a network scanner, or import an image to test editing and export.", 13f, MUTED))
-                addView(btn("Go to scanner") { screen = Screen.SCANNER; render() })
+                addView(bigBtn("+  Scan a page") { scanAnotherPage() })
+                addView(btn("Go to scanner", false) { screen = Screen.SCANNER; render() })
                 addView(btn("Import an image", false) { importImage() })
             }); return
         }
@@ -895,8 +919,30 @@ class MainActivity : Activity() {
             cell.addView(tv("Page ${i + 1}", 11f, if (i == selected) TEAL else MUTED, i == selected))
             thumbs.addView(cell)
         }
+        // "+" tile at the end of the page strip: scan + append to this document.
+        thumbs.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            background = roundBg(TEAL_SOFT, 14, TEAL)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.MATCH_PARENT)
+                .apply { rightMargin = dp(8) }
+            minimumHeight = dp(104)
+            contentDescription = "Scan new page and add to this document"
+            setOnClickListener { pressAnim(this); scanAnotherPage() }
+            addView(tv("+", 34f, TEAL, true).apply { gravity = Gravity.CENTER })
+            addView(tv("Scan page", 11f, TEAL, true).apply { gravity = Gravity.CENTER })
+            addView(tv("add to doc", 10f, MUTED).apply { gravity = Gravity.CENTER })
+        })
         col.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false; setPadding(0, 0, dp(16), dp(12)); addView(thumbs)
+        })
+        // Prominent multi-page PDF export, right under the pages.
+        col.addView(card().apply {
+            addView(tv("Document \u00b7 ${pages.size} page(s)", 15f, INK, true))
+            addView(tv("Tap + above to scan more pages into this same document, then export one PDF with all pages.", 12f, MUTED)
+                .apply { setPadding(0, dp(4), 0, 0) })
+            addView(bigBtn("Export PDF (${pages.size} page${if (pages.size == 1) "" else "s"})") { exportPdf(share = false) })
+            addView(btn("Share PDF", false) { exportPdf(share = true) })
         })
         col.addView(card().apply {
             val bmp = Store.renderPage(page, 1100)
@@ -958,7 +1004,7 @@ class MainActivity : Activity() {
         })
         col.addView(card().apply {
             addView(tv("Export ${pages.size} page(s)", 15f, INK, true))
-            addView(btn("Save PDF to Downloads") { exportPdf(share = false) })
+            addView(bigBtn("Export PDF (${pages.size} page${if (pages.size == 1) "" else "s"}) to Downloads") { exportPdf(share = false) })
             addView(btn("Share PDF", false) { exportPdf(share = true) })
             addView(btn("Save JPEG pages to Downloads", false) { exportImages(png = false) })
             addView(btn("Save PNG pages to Downloads", false) { exportImages(png = true) })
