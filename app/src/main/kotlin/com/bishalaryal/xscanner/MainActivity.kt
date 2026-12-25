@@ -2,6 +2,7 @@ package com.bishalaryal.xscanner
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -17,6 +18,7 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.view.DragEvent
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -29,7 +31,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.1.6"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.1.7"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -81,6 +83,9 @@ class MainActivity : Activity() {
     private var updateChecked = false
     private var updateTag = ""; private var updateUrl = ""; private var updateNotes = ""
     private var updateDismissed = false
+    private var updatePopupShownFor = ""
+    private var lastUpdateCheckAt = 0L
+    private var busyProgress = -1  // -1 indeterminate, 0..100 determinate
     private var advancedOpen = false
     private var lastScanFailed = false
     private val scrollPositions = mutableMapOf<Screen, Int>()
@@ -97,6 +102,12 @@ class MainActivity : Activity() {
         render()
         endpoint?.let { connect(it, silent = true) }  // remember last printer
         if (!updateChecked) { updateChecked = true; checkUpdate(manual = false) }
+    }
+    override fun onResume() {
+        super.onResume()
+        // Re-check in background if the app was away a while (not on every resume).
+        if (updateChecked && System.currentTimeMillis() - lastUpdateCheckAt > 30 * 60 * 1000L)
+            checkUpdate(manual = false)
     }
     override fun onDestroy() { stopDiscovery(); super.onDestroy() }
     override fun onBackPressed() {
@@ -290,7 +301,16 @@ class MainActivity : Activity() {
         bannerView()?.let { col.addView(it) }
         if (updateTag.isNotEmpty() && !updateDismissed) col.addView(updateCard())
         if (busy) col.addView(card().apply {
-            addView(ProgressBar(this@MainActivity).apply {
+            if (busyProgress >= 0) {
+                addView(ProgressBar(this@MainActivity, null,
+                    android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100; progress = busyProgress
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(10))
+                })
+                addView(tv("$busyProgress%", 18f, TEAL, true).apply {
+                    gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) })
+            } else addView(ProgressBar(this@MainActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { gravity = Gravity.CENTER_HORIZONTAL }
             })
             addView(tv(busyText, 14f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) })
@@ -344,19 +364,42 @@ class MainActivity : Activity() {
             col.animate().alpha(1f).translationY(0f).setDuration(220).start()
         }
     }
+    private fun updateNotesText(): String = updateNotes.lineSequence()
+        .map { it.trim().trimStart('#', '-', '*', ' ') }.filter { it.isNotEmpty() }
+        .joinToString("\n") { "\u2022 $it" }.ifBlank { "\u2022 Bug fixes and improvements" }
     private fun updateCard(): View = card().apply {
         addView(tv("Update available: v$updateTag", 15f, INK, true))
         addView(tv("You have v$VERSION. What's new:", 12f, MUTED))
-        val notes = updateNotes.lineSequence()
-            .map { it.trim().trimStart('#', '-', '*', ' ') }.filter { it.isNotEmpty() }
-            .joinToString("\n") { "• $it" }.ifBlank { "• Bug fixes and improvements" }
         addView(ScrollView(this@MainActivity).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(110))
-            addView(tv(notes, 13f, MUTED))
+            addView(tv(updateNotesText(), 13f, MUTED))
         })
         addView(btn("Download & install update") { downloadUpdate(updateUrl) })
         addView(btn("Later", false) { updateDismissed = true; render() })
+    }
+    /** Optimized popup shown once per new version when the background check finds it. */
+    private fun showUpdatePopup() {
+        if (isFinishing || updateTag.isEmpty()) return
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(4))
+            addView(tv("v$VERSION \u2192 v$updateTag", 13f, TEAL, true))
+            addView(tv("What's new:", 12f, MUTED).apply { setPadding(0, dp(6), 0, dp(4)) })
+            addView(ScrollView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(170))
+                background = roundBg(TEAL_SOFT, 12)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                addView(tv(updateNotesText(), 13f, INK))
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Update available")
+            .setView(body)
+            .setPositiveButton("Download & install") { _, _ -> downloadUpdate(updateUrl) }
+            .setNegativeButton("Later", null)
+            .show()
     }
     private fun bottomNav(): View {
         val nav = LinearLayout(this).apply {
@@ -691,28 +734,22 @@ class MainActivity : Activity() {
             }
         }
     }
-    // Pages "+" tile: scan another page into the SAME document, same printer/settings.
+    // Pages "+" tile: ONE tap scans a new page directly into the SAME document.
+    // No chooser/navigation: last printer + last source/settings are reused as-is
+    // (Flatbed is the saved default when no source was ever chosen). To change
+    // source/settings, the user picks them on the Scan page before tapping +.
     private fun scanAnotherPage() {
-        if (endpoint == null) {
+        if (busy || scanning) return  // ignore double-taps while a scan runs
+        val ep = endpoint ?: run {
             showBanner("No scanner connected. Set up your printer in Settings first.", true)
             screen = Screen.SETTINGS; render(); return
         }
         val sources = caps?.sources()?.ifEmpty { listOf(choice.source) } ?: listOf(choice.source)
-        if (sources.size <= 1) { startScan(); return }
-        val labels = sources.map { src ->
-            val name = if (src == "ADF") "ADF feeder (pages on top)" else "Flatbed glass (one page)"
-            if (src == choice.source) "$name  \u2022  current" else name
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Scan new page from")
-            .setMessage("Same printer and settings (${choice.dpi} DPI \u00b7 ${colorLabel(choice.colorMode)} \u00b7 ${choice.pageName}). " +
-                "New page(s) are added to this document (${pages.size} page(s) now).")
-            .setItems(labels) { _, which ->
-                choice.source = sources[which]
-                choice.dpi = caps?.clampDpi(choice.source, choice.dpi) ?: choice.dpi
-                saveSaved(); startScan()
-            }
-            .setNegativeButton("Cancel", null).show()
+        if (choice.source !in sources)
+            choice.source = if ("Flatbed" in sources) "Flatbed" else sources.first()
+        choice.dpi = caps?.clampDpi(choice.source, choice.dpi) ?: choice.dpi
+        saveSaved()
+        doScan(ep)  // direct: also skips the high-DPI confirm, last settings stand
     }
     private fun startScan() {
         val ep = endpoint ?: run {
@@ -909,6 +946,31 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.WRAP_CONTENT)
                     .apply { rightMargin = dp(8) }
                 setOnClickListener { selected = i; render() }
+                // Long-press drag to reorder: drop on another page to move there.
+                setOnLongClickListener {
+                    val shadow = View.DragShadowBuilder(this)
+                    startDragAndDrop(ClipData.newPlainText("page", p.id), shadow, p.id, 0)
+                    true
+                }
+                setOnDragListener { v, ev ->
+                    when (ev.action) {
+                        DragEvent.ACTION_DRAG_ENTERED -> {
+                            v.background = roundBg(TEAL_SOFT, 14, TEAL); true }
+                        DragEvent.ACTION_DRAG_EXITED -> {
+                            v.background = roundBg(CARD, 14, if (i == selected) TEAL else BORDER); true }
+                        DragEvent.ACTION_DROP -> {
+                            val dragId = ev.localState as? String
+                            val from = pages.indexOfFirst { it.id == dragId }
+                            if (from >= 0 && from != i) {
+                                val moved = pages.removeAt(from)
+                                pages.add(i.coerceIn(0, pages.size), moved)
+                                selected = pages.indexOf(moved)
+                            }
+                            saveRender(); true }
+                        DragEvent.ACTION_DRAG_ENDED -> true
+                        else -> true
+                    }
+                }
             }
             val bmp = Store.renderPage(p, 220)
             cell.addView(ImageView(this).apply {
@@ -931,11 +993,13 @@ class MainActivity : Activity() {
             setOnClickListener { pressAnim(this); scanAnotherPage() }
             addView(tv("+", 34f, TEAL, true).apply { gravity = Gravity.CENTER })
             addView(tv("Scan page", 11f, TEAL, true).apply { gravity = Gravity.CENTER })
-            addView(tv("add to doc", 10f, MUTED).apply { gravity = Gravity.CENTER })
+            addView(tv("add to doc \u00b7 ${choice.source}", 10f, MUTED).apply { gravity = Gravity.CENTER })
         })
         col.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false; setPadding(0, 0, dp(16), dp(12)); addView(thumbs)
+            isHorizontalScrollBarEnabled = false; setPadding(0, 0, dp(16), dp(4)); addView(thumbs)
         })
+        col.addView(tv("Tap a page to edit \u00b7 long-press and drag a page to reorder \u00b7 tap the big preview for full screen",
+            11f, MUTED).apply { setPadding(dp(2), 0, dp(2), dp(10)) })
         // Prominent multi-page PDF export, right under the pages.
         col.addView(card().apply {
             addView(tv("Document \u00b7 ${pages.size} page(s)", 15f, INK, true))
@@ -948,11 +1012,24 @@ class MainActivity : Activity() {
             val bmp = Store.renderPage(page, 1100)
             addView(ImageView(this@MainActivity).apply {
                 if (bmp != null) setImageBitmap(bmp)
-                adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
+                adjustViewBounds = true
+                // Resize scale is visible here: smaller = margins, larger = zoomed crop.
+                scaleType = if (page.scale > 1f) ImageView.ScaleType.CENTER_CROP
+                            else ImageView.ScaleType.FIT_CENTER
+                if (page.scale < 1f) {
+                    val pad = ((1f - page.scale) * dp(190)).toInt()
+                    setPadding(pad, pad, pad, pad)
+                }
                 background = roundBg(TEAL_SOFT, 14)
+                contentDescription = "Page ${selected + 1} preview. Tap for full screen."
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(380))
+                setOnClickListener { fullScreenPreview() }
             })
+            addView(tv("Page ${selected + 1} of ${pages.size} \u00b7 size ${(page.scale * 100).toInt()}%" +
+                (if (page.deskew != 0f) " \u00b7 straightened ${page.deskew}\u00b0" else "") +
+                " \u00b7 tap preview for full screen", 11f, MUTED)
+                .apply { setPadding(dp(2), dp(6), dp(2), 0) })
             val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
             fun smallBtn(label: String, action: () -> Unit) = Button(this@MainActivity).apply {
                 text = label; textSize = 12f; isAllCaps = false; setTextColor(TEAL)
@@ -987,6 +1064,31 @@ class MainActivity : Activity() {
                     .setNegativeButton("Cancel", null).show()
             })
             addView(row2)
+            val row3 = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            row3.addView(smallBtn("Full screen") { fullScreenPreview() })
+            row3.addView(smallBtn("Straighten") {
+                page.deskew = 0f; saveRender()
+            })
+            row3.addView(smallBtn("Reset size") { page.scale = 1f; saveRender() })
+            addView(row3)
+        })
+        col.addView(card().apply {
+            addView(tv("Crop page ${selected + 1}", 15f, INK, true))
+            addView(tv("Drag the corners or edges, or drag inside the box to move it.",
+                12f, MUTED).apply { setPadding(0, dp(4), 0, dp(8)) })
+            val cropBmp = Store.renderPage(page, 900, ignoreCrop = true)
+            if (cropBmp != null) {
+                val d = displayedCrop(page)
+                addView(CropView(this@MainActivity, cropBmp, d[0], d[1], d[2], d[3], TEAL,
+                    onDone = { saveRender() })
+                { dl, dt, dr, db -> applyDisplayedCrop(page, dl, dt, dr, db) }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                })
+            }
+            addView(btn("Reset crop", false) {
+                page.cropL = 0f; page.cropT = 0f; page.cropR = 0f; page.cropB = 0f; saveRender()
+            })
         })
         col.addView(card().apply {
             addView(tv("Adjust page ${selected + 1}", 15f, INK, true))
@@ -994,12 +1096,19 @@ class MainActivity : Activity() {
             addView(slider("Crop right", (page.cropR * 100).toInt(), 45) { page.cropR = it / 100f })
             addView(slider("Crop top", (page.cropT * 100).toInt(), 45) { page.cropT = it / 100f })
             addView(slider("Crop bottom", (page.cropB * 100).toInt(), 45) { page.cropB = it / 100f })
-            addView(slider("Brightness", page.brightness + 100, 200) { page.brightness = it - 100 })
-            addView(slider("Contrast", page.contrast + 100, 200) { page.contrast = it - 100 })
+            addView(slider("Brightness", page.brightness + 100, 200,
+                { "${it - 100}" }) { page.brightness = it - 100 })
+            addView(slider("Contrast", page.contrast + 100, 200,
+                { "${it - 100}" }) { page.contrast = it - 100 })
+            addView(slider("Straighten (deskew)", (page.deskew * 2).toInt() + 20, 40,
+                { "${(it - 20) / 2f}\u00b0" }) { page.deskew = (it - 20) / 2f })
+            addView(slider("Resize page", (page.scale * 100).toInt(), 150,
+                { "$it%" }) { page.scale = (it.coerceIn(50, 150)) / 100f })
             addView(toggleRow("Grayscale", "", page.grayscale) { page.grayscale = it; saveRender() })
             addView(btn("Reset adjustments", false) {
                 page.rotation = 0; page.cropL = 0f; page.cropR = 0f; page.cropT = 0f; page.cropB = 0f
-                page.brightness = 0; page.contrast = 0; page.grayscale = false; saveRender()
+                page.brightness = 0; page.contrast = 0; page.grayscale = false
+                page.deskew = 0f; page.scale = 1f; saveRender()
             })
         })
         col.addView(card().apply {
@@ -1018,19 +1127,67 @@ class MainActivity : Activity() {
             })
         })
     }
+    // Crop fractions are stored in original-image space; the crop editor works
+    // in displayed (rotated) space. Convert both ways for 0/90/180/270.
+    private fun displayedCrop(p: PageItem): FloatArray = when (((p.rotation % 360) + 360) % 360) {
+        90 -> floatArrayOf(p.cropB, p.cropL, p.cropT, p.cropR)
+        180 -> floatArrayOf(p.cropR, p.cropB, p.cropL, p.cropT)
+        270 -> floatArrayOf(p.cropT, p.cropR, p.cropB, p.cropL)
+        else -> floatArrayOf(p.cropL, p.cropT, p.cropR, p.cropB)
+    }
+    private fun applyDisplayedCrop(p: PageItem, dl: Float, dt: Float, dr: Float, db: Float) {
+        when (((p.rotation % 360) + 360) % 360) {
+            90 -> { p.cropL = dt; p.cropT = dr; p.cropR = db; p.cropB = dl }
+            180 -> { p.cropL = dr; p.cropT = db; p.cropR = dl; p.cropB = dt }
+            270 -> { p.cropL = db; p.cropT = dl; p.cropR = dt; p.cropB = dr }
+            else -> { p.cropL = dl; p.cropT = dt; p.cropR = dr; p.cropB = db }
+        }
+        Store.saveSession(this, pages)  // live-save; preview refreshes on next render
+    }
+    private fun fullScreenPreview() {
+        if (pages.isEmpty()) return
+        val page = pages[selected.coerceIn(0, pages.lastIndex)]
+        val bmp = Store.renderPage(page, 2000) ?: return
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root.addView(ZoomImageView(this, bmp), FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setBackgroundColor(Color.argb(170, 0, 0, 0))
+        }
+        bar.addView(TextView(this).apply {
+            text = "Page ${selected + 1} of ${pages.size} \u00b7 pinch to zoom, drag to pan"
+            textSize = 13f; setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        bar.addView(Button(this).apply {
+            text = "Close"; isAllCaps = false; setTextColor(Color.WHITE)
+            background = roundBg(TEAL, 18); minHeight = dp(44)
+            setOnClickListener { dialog.dismiss() }
+        })
+        root.addView(bar, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM))
+        dialog.setContentView(root)
+        dialog.show()
+    }
     private fun saveRender() { Store.saveSession(this, pages); render() }
-    private fun slider(label: String, value: Int, max: Int, onSet: (Int) -> Unit): View {
+    private fun slider(label: String, value: Int, max: Int,
+                       format: (Int) -> String = { it.toString() },
+                       onSet: (Int) -> Unit): View {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, 0) }
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         head.addView(tv(label, 13f, INK).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
-        val valTv = tv(value.toString(), 13f, MUTED)
+        val valTv = tv(format(value.coerceIn(0, max)), 13f, MUTED)
         head.addView(valTv); wrap.addView(head)
         wrap.addView(SeekBar(this).apply {
             this.max = max; progress = value.coerceIn(0, max)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) { onSet(p); valTv.text = p.toString() }
+                    if (fromUser) { onSet(p); valTv.text = format(p) }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) { saveRender() }
@@ -1180,6 +1337,7 @@ class MainActivity : Activity() {
         })
     }
     private fun checkUpdate(manual: Boolean) {
+        lastUpdateCheckAt = System.currentTimeMillis()
         io.execute {
             try {
                 val conn = URL("https://api.github.com/repos/arybishal/XscannerForMobile/releases/latest")
@@ -1203,6 +1361,9 @@ class MainActivity : Activity() {
                     if (tag.isNotEmpty() && isNewer(tag, VERSION) && apkUrl.isNotEmpty()) {
                         updateTag = tag; updateUrl = apkUrl; updateNotes = notes
                         updateDismissed = false; render()
+                        if (updatePopupShownFor != tag) {
+                            updatePopupShownFor = tag; showUpdatePopup()
+                        }
                     } else if (manual) toast("You are on the latest version (v$VERSION).")
                 }
             } catch (_: Exception) {
@@ -1220,21 +1381,48 @@ class MainActivity : Activity() {
         return false
     }
     private fun downloadUpdate(url: String) {
-        busy = true; busyText = "Downloading update…"; render()
+        if (url.isEmpty()) { toast("No update download link yet."); return }
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            toast("Allow installs from Xscanner, then tap Download & install again.")
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")))
+            return
+        }
+        busy = true; busyProgress = 0; busyText = "Downloading update\u2026 0%"; render()
         io.execute {
             try {
                 val conn = URL(url).openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = true
+                conn.connectTimeout = 15000; conn.readTimeout = 30000
+                val total = conn.contentLengthLong
                 val out = File(cacheDir, "XscannerForMobile-update.apk")
-                conn.inputStream.use { input -> out.outputStream().use { input.copyTo(it) } }
-                runOnUiThread {
-                    busy = false; render()
-                    if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
-                        toast("Allow installs from Xscanner, then tap Check for update again.")
-                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:$packageName")))
-                        return@runOnUiThread
+                var done = 0L; var lastPct = -1
+                conn.inputStream.use { input ->
+                    out.outputStream().use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf); if (n < 0) break
+                            output.write(buf, 0, n); done += n
+                            val pct = if (total > 0) ((done * 100) / total).toInt() else -1
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                val mb = String.format(java.util.Locale.US, "%.1f", done / 1048576.0)
+                                val totMb = if (total > 0)
+                                    " / " + String.format(java.util.Locale.US, "%.1f MB", total / 1048576.0)
+                                    else " MB"
+                                runOnUiThread {
+                                    busyProgress = if (pct >= 0) pct else -1
+                                    busyText = if (pct >= 0)
+                                        "Downloading update\u2026 $pct% ($mb$totMb)"
+                                        else "Downloading update\u2026 $mb$totMb"
+                                    render()
+                                }
+                            }
+                        }
                     }
+                }
+                runOnUiThread {
+                    busy = false; busyProgress = -1; render()
                     val uri = Uri.parse("content://com.bishalaryal.xscanner.share/${out.name}")
                     startActivity(Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(uri, "application/vnd.android.package-archive")
@@ -1242,7 +1430,10 @@ class MainActivity : Activity() {
                     })
                 }
             } catch (e: Exception) {
-                runOnUiThread { busy = false; showBanner("Update download failed: ${e.message}", true) }
+                runOnUiThread {
+                    busy = false; busyProgress = -1
+                    showBanner("Update download failed: ${e.message}. Tap Download & install to retry.", true)
+                }
             }
         }
     }

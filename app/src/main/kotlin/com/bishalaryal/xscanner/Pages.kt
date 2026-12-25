@@ -28,20 +28,24 @@ data class PageItem(
     var cropR: Float = 0f, var cropB: Float = 0f,   // fractions 0..0.45
     var brightness: Int = 0,        // -100..100
     var contrast: Int = 0,          // -100..100
-    var grayscale: Boolean = false
+    var grayscale: Boolean = false,
+    var deskew: Float = 0f,         // fine straighten angle, degrees -10..10
+    var scale: Float = 1f           // resize/output scale 0.5..1.5
 ) {
     fun toJson() = JSONObject().apply {
         put("id", id); put("file", file); put("rotation", rotation)
         put("cropL", cropL.toDouble()); put("cropT", cropT.toDouble())
         put("cropR", cropR.toDouble()); put("cropB", cropB.toDouble())
         put("brightness", brightness); put("contrast", contrast); put("grayscale", grayscale)
+        put("deskew", deskew.toDouble()); put("scale", scale.toDouble())
     }
     companion object {
         fun fromJson(o: JSONObject) = PageItem(
             o.optString("id"), o.optString("file"), o.optInt("rotation"),
             o.optDouble("cropL").toFloat(), o.optDouble("cropT").toFloat(),
             o.optDouble("cropR").toFloat(), o.optDouble("cropB").toFloat(),
-            o.optInt("brightness"), o.optInt("contrast"), o.optBoolean("grayscale"))
+            o.optInt("brightness"), o.optInt("contrast"), o.optBoolean("grayscale"),
+            o.optDouble("deskew").toFloat(), o.optDouble("scale", 1.0).toFloat())
     }
 }
 
@@ -111,7 +115,7 @@ object Store {
     }
 
     /** Decode with edits applied. maxDim caps memory for previews and export. */
-    fun renderPage(p: PageItem, maxDim: Int): Bitmap? {
+    fun renderPage(p: PageItem, maxDim: Int, ignoreCrop: Boolean = false): Bitmap? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(p.file, opts)
         var sample = 1
@@ -119,19 +123,26 @@ object Store {
         var bmp = BitmapFactory.decodeFile(p.file, BitmapFactory.Options().apply { inSampleSize = sample })
             ?: return null
         // crop
-        val l = (bmp.width * p.cropL).toInt(); val t = (bmp.height * p.cropT).toInt()
-        val w = (bmp.width * (1 - p.cropL - p.cropR)).toInt().coerceAtLeast(1)
-        val h = (bmp.height * (1 - p.cropT - p.cropB)).toInt().coerceAtLeast(1)
+        val cl = if (ignoreCrop) 0f else p.cropL; val ct = if (ignoreCrop) 0f else p.cropT
+        val cr = if (ignoreCrop) 0f else p.cropR; val cb = if (ignoreCrop) 0f else p.cropB
+        val l = (bmp.width * cl).toInt(); val t = (bmp.height * ct).toInt()
+        val w = (bmp.width * (1 - cl - cr)).toInt().coerceAtLeast(1)
+        val h = (bmp.height * (1 - ct - cb)).toInt().coerceAtLeast(1)
         if (l > 0 || t > 0 || w < bmp.width || h < bmp.height) {
             val c = Bitmap.createBitmap(bmp, l.coerceIn(0, bmp.width - 1), t.coerceIn(0, bmp.height - 1),
                 min(w, bmp.width - l), min(h, bmp.height - t))
             if (c !== bmp) { bmp.recycle(); bmp = c }
         }
-        // rotate
-        if (p.rotation % 360 != 0) {
-            val m = Matrix().apply { postRotate(p.rotation.toFloat()) }
+        // rotate (90-degree steps) + deskew (fine straighten angle), flattened on white
+        val angle = p.rotation + p.deskew
+        if (angle % 360f != 0f) {
+            val m = Matrix().apply { postRotate(angle) }
             val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-            if (r !== bmp) { bmp.recycle(); bmp = r }
+            if (r !== bmp) {
+                val flat = Bitmap.createBitmap(r.width, r.height, Bitmap.Config.ARGB_8888)
+                val fc = Canvas(flat); fc.drawColor(Color.WHITE); fc.drawBitmap(r, 0f, 0f, null)
+                bmp.recycle(); r.recycle(); bmp = flat
+            }
         }
         // brightness / contrast / grayscale
         if (p.brightness != 0 || p.contrast != 0 || p.grayscale) {
@@ -150,6 +161,13 @@ object Store {
             canvas.drawBitmap(bmp, 0f, 0f, Paint().apply { colorFilter = ColorMatrixColorFilter(cm) })
             bmp.recycle(); bmp = out
         }
+        // resize / output scale (skipped for the crop editor's base image)
+        if (!ignoreCrop && p.scale != 1f) {
+            val sw = (bmp.width * p.scale).toInt().coerceAtLeast(1)
+            val sh = (bmp.height * p.scale).toInt().coerceAtLeast(1)
+            val scaled = Bitmap.createScaledBitmap(bmp, sw, sh, true)
+            if (scaled !== bmp) { bmp.recycle(); bmp = scaled }
+        }
         return bmp
     }
 
@@ -162,7 +180,7 @@ object Store {
             val ph = if (landscape) 595 else 842
             val page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, i + 1).create())
             page.canvas.drawColor(Color.WHITE)
-            val scale = min(pw.toFloat() / bmp.width, ph.toFloat() / bmp.height)
+            val scale = min(pw.toFloat() / bmp.width, ph.toFloat() / bmp.height) * p.scale
             val dw = bmp.width * scale; val dh = bmp.height * scale
             val dst = RectF((pw - dw) / 2, (ph - dh) / 2, (pw + dw) / 2, (ph + dh) / 2)
             page.canvas.drawBitmap(bmp, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
