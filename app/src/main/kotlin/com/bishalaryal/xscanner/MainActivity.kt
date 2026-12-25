@@ -27,6 +27,7 @@ import android.text.TextWatcher
 import android.view.DragEvent
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -41,7 +42,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.2.2"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.2.3"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -133,6 +134,14 @@ class MainActivity : Activity() {
     private var lastScanFailed = false
     private val scrollPositions = mutableMapOf<Screen, Int>()
     private var activeScroll: ScrollView? = null
+    private var activeCol: LinearLayout? = null
+    // Pager motion state: where the incoming page starts (px) when a swipe
+    // hands over mid-drag, and where the nav indicator was under the finger.
+    private var pendingEnterFromPx: Float? = null
+    private var pendingIndicatorFromPx: Float? = null
+    private var navIndicatorRef: View? = null
+    private var navCellWidthPx = 0f
+    private var navIndicatorX0 = 0f
     private var renderedScreen: Screen? = null
     private var statusInset = 0   // status-bar height px, from WindowInsets
     private var navInset = 0      // navigation-bar height px, from WindowInsets
@@ -334,6 +343,7 @@ class MainActivity : Activity() {
                 body.layoutParams.height =
                     (startH + (endH - startH) * t).toInt().coerceAtLeast(0)
                 body.alpha = startAlpha + (endAlpha - startAlpha) * t
+                body.translationY = if (open) -dp(10) * (1f - t) else -dp(6) * t
                 chevron.rotation = startRot + (targetRot - startRot) * t
                 body.requestLayout()
             }
@@ -342,7 +352,7 @@ class MainActivity : Activity() {
                     if (gen != manualAnimGen) return
                     manualAnimator = null
                     body.layoutParams.height = ViewGroup.LayoutParams.WRAP_CONTENT
-                    body.alpha = 1f
+                    body.alpha = 1f; body.translationY = 0f
                     body.visibility = if (open) View.VISIBLE else View.GONE
                     chevron.rotation = targetRot
                     body.requestLayout()
@@ -475,11 +485,12 @@ class MainActivity : Activity() {
         // Preserve scroll: remember where the outgoing screen was scrolled to,
         // so chip/toggle/theme clicks (which re-render) never jump to top.
         val prevScreen = renderedScreen
+        val oldScroll = activeScroll
         activeScroll?.let { sv -> prevScreen?.let { scrollPositions[it] = sv.scrollY } }
         val sameScreen = prevScreen == screen
         saveSaved()
         val root = FrameLayout(this).apply { setBackgroundColor(BG) }
-        val scroll = ScrollView(this).apply {
+        val scroll = PageScrollView().apply {
             isFillViewport = true
             setOnScrollChangeListener { _, _, y, _, _ -> scrollPositions[screen] = y }
             layoutParams = FrameLayout.LayoutParams(
@@ -540,7 +551,12 @@ class MainActivity : Activity() {
         }
         scroll.addView(col)
         root.addView(scroll)
+        // Bottom nav is a SIBLING of the scrolling/sliding content, added
+        // last so it stays on top: only col (and the outgoing oldCol)
+        // ever get translationX, so the nav bar itself stays FIXED while
+        // pages slide/swipe underneath it. Only its indicator pill moves.
         val nav = bottomNav()
+        nav.translationX = 0f
         root.addView(nav)
         root.setOnApplyWindowInsetsListener { _, insets ->
             val top: Int; val bottom: Int
@@ -564,7 +580,7 @@ class MainActivity : Activity() {
         }
         setContentView(root)
         root.requestApplyInsets()
-        activeScroll = scroll; renderedScreen = screen
+        activeScroll = scroll; activeCol = col; renderedScreen = screen
         val restoreY = scrollPositions[screen] ?: 0
         if (restoreY > 0) {
             // Restore after layout so content height is known; double-post
@@ -572,20 +588,36 @@ class MainActivity : Activity() {
             scroll.post { scroll.scrollTo(0, restoreY)
                 scroll.post { if (scroll.scrollY != restoreY) scroll.scrollTo(0, restoreY) } }
         }
-        if (!sameScreen && !reducedMotion()) {
-            // Slide in from the side the new tab sits on (nav order), with
-            // a soft fade. Same-screen re-renders never animate, so chips,
-            // sliders and typing stay perfectly still.
+        if (!sameScreen && prevScreen != null && !reducedMotion()) {
+            // True pager slide: the new page enters from a full screen width
+            // on the side its tab sits, while the old page slides out the
+            // opposite side in the same motion. A finger swipe hands over
+            // mid-drag (pendingEnterFromPx) so the page keeps following the
+            // finger with no jump. Same-screen re-renders never animate.
             val order = Screen.values().toList()
-            val dir = if (prevScreen == null ||
-                order.indexOf(screen) >= order.indexOf(prevScreen)) 1 else -1
-            col.alpha = 0f
-            col.translationX = dp(56).toFloat() * dir
-            col.translationY = dp(4).toFloat()
-            col.animate().alpha(1f).translationX(0f).translationY(0f)
-                .setDuration(300)
-                .setInterpolator(DecelerateInterpolator(1.6f)).start()
-        }
+            val dir = if (order.indexOf(screen) >= order.indexOf(prevScreen)) 1 else -1
+            val width = resources.displayMetrics.widthPixels.toFloat()
+            val enterFrom = pendingEnterFromPx ?: (dir * width)
+            pendingEnterFromPx = null
+            val dur = (340f * kotlin.math.abs(enterFrom) / width)
+                .toLong().coerceIn(180L, 340L)
+            col.translationX = enterFrom
+            col.animate().translationX(0f).setDuration(dur)
+                .setInterpolator(DecelerateInterpolator(1.4f)).start()
+            if (oldScroll != null && oldScroll !== scroll) {
+                (oldScroll.parent as? ViewGroup)?.removeView(oldScroll)
+                oldScroll.layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT)
+                root.addView(oldScroll, 0)
+                val oldCol = oldScroll.getChildAt(0)
+                oldCol?.translationX = enterFrom - dir * width
+                oldCol?.animate()?.translationX(-dir * width)?.setDuration(dur)
+                    ?.setInterpolator(DecelerateInterpolator(1.4f))
+                    ?.withEndAction { root.removeView(oldScroll) }?.start()
+                    ?: root.removeView(oldScroll)
+            }
+        } else pendingEnterFromPx = null
     }
     private fun updateNotesText(): String = updateNotes.lineSequence()
         .map { it.trim().trimStart('#', '-', '*', ' ') }.filter { it.isNotEmpty() }
@@ -623,6 +655,116 @@ class MainActivity : Activity() {
             .setPositiveButton("Download & install") { _, _ -> downloadUpdate(updateUrl) }
             .setNegativeButton("Later", null)
             .show()
+    }
+
+    /**
+     * Content swipe between tabs: horizontal drag anywhere on the page
+     * (except Pages editor, sliders, switches, text fields) moves the page
+     * with the finger and the nav indicator in proportion; release past
+     * 22% of the width or a fast fling switches tab with the slide
+     * continuing from the finger position, otherwise it snaps back.
+     * Rubber-band resistance at the first/last tab.
+     */
+    private inner class PageScrollView : ScrollView(this@MainActivity) {
+        private var downX = 0f; private var downY = 0f
+        private var swiping = false; private var blocked = false
+        private var tracker: VelocityTracker? = null
+        private fun hitBlocked(v: View, x: Float, y: Float): Boolean {
+            if (v.visibility != View.VISIBLE) return false
+            if (x < v.left || x > v.right || y < v.top || y > v.bottom) return false
+            if (v is SeekBar || v is Switch || v is EditText) return true
+            if (v is ViewGroup) for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i)
+                if (hitBlocked(c, x - v.left + v.scrollX, y - v.top + v.scrollY)) return true
+            }
+            return false
+        }
+        override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY; swiping = false
+                    blocked = screen == Screen.EDIT || reducedMotion() ||
+                        (getChildAt(0)?.let { hitBlocked(it, e.x, e.y + scrollY) } ?: false)
+                    tracker?.recycle(); tracker = VelocityTracker.obtain()
+                    tracker?.addMovement(e)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    tracker?.addMovement(e)
+                    if (!blocked && !swiping) {
+                        val dx = e.rawX - downX; val dy = e.rawY - downY
+                        if (kotlin.math.abs(dx) > dp(12) &&
+                            kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.6f) {
+                            swiping = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            return true
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    tracker?.recycle(); tracker = null
+                }
+            }
+            return super.onInterceptTouchEvent(e)
+        }
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            if (!swiping) return super.onTouchEvent(e)
+            tracker?.addMovement(e)
+            val order = Screen.values().toList()
+            val sel = order.indexOf(screen)
+            val width = resources.displayMetrics.widthPixels.toFloat()
+            fun effDx(): Float {
+                var dx = e.rawX - downX
+                if ((sel == 0 && dx > 0) || (sel == order.lastIndex && dx < 0))
+                    dx *= 0.35f  // rubber band at the ends
+                return dx
+            }
+            when (e.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = effDx()
+                    activeCol?.animate()?.cancel()
+                    activeCol?.translationX = dx
+                    val ind = navIndicatorRef
+                    if (ind != null && navCellWidthPx > 0f) {
+                        ind.animate().cancel()
+                        ind.translationX = (navIndicatorX0 +
+                            (sel - dx / width) * navCellWidthPx)
+                            .coerceIn(navIndicatorX0,
+                                navIndicatorX0 + order.lastIndex * navCellWidthPx)
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    swiping = false
+                    val dx = effDx()
+                    tracker?.computeCurrentVelocity(1000)
+                    val vx = tracker?.xVelocity ?: 0f
+                    tracker?.recycle(); tracker = null
+                    val target = when {
+                        e.actionMasked != MotionEvent.ACTION_UP -> sel
+                        (dx < -width * 0.22f || vx < -900f) && sel < order.lastIndex -> sel + 1
+                        (dx > width * 0.22f || vx > 900f) && sel > 0 -> sel - 1
+                        else -> sel
+                    }
+                    if (target != sel) {
+                        val dir = if (target > sel) 1 else -1
+                        pendingEnterFromPx = dir * width + dx
+                        pendingIndicatorFromPx = navIndicatorRef?.translationX
+                        screen = order[target]; render()
+                    } else {
+                        activeCol?.animate()?.translationX(0f)?.setDuration(240)
+                            ?.setInterpolator(DecelerateInterpolator(1.6f))?.start()
+                        val ind = navIndicatorRef
+                        if (ind != null && navCellWidthPx > 0f)
+                            ind.animate()
+                                .translationX(navIndicatorX0 + sel * navCellWidthPx)
+                                .setDuration(240)
+                                .setInterpolator(DecelerateInterpolator(1.6f)).start()
+                    }
+                    return true
+                }
+            }
+            return true
+        }
     }
     private fun bottomNav(): View {
         val items = listOf(
@@ -670,8 +812,12 @@ class MainActivity : Activity() {
                 lp.height = dp(44)
                 indicator.layoutParams = lp
                 val target = indicatorX(index)
-                if (animate && !reducedMotion() && prevNavIndex != index) {
-                    indicator.translationX = indicatorX(prevNavIndex)
+                navIndicatorRef = indicator; navCellWidthPx = cw
+                navIndicatorX0 = indicatorX(0)
+                val fromPx = pendingIndicatorFromPx; pendingIndicatorFromPx = null
+                if (animate && !reducedMotion() &&
+                    (prevNavIndex != index || fromPx != null)) {
+                    indicator.translationX = fromPx ?: indicatorX(prevNavIndex)
                     indicator.animate().translationX(target).setDuration(320)
                         .setInterpolator(DecelerateInterpolator(1.8f)).start()
                 } else {
@@ -726,6 +872,7 @@ class MainActivity : Activity() {
                                     .coerceIn(0, items.lastIndex) else selIndex
                             if (e.actionMasked == MotionEvent.ACTION_UP &&
                                 nearest != selIndex) {
+                                pendingIndicatorFromPx = indicator.translationX
                                 screen = items[nearest].first; render()
                             } else {
                                 // Snap back smoothly.
