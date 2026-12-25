@@ -45,7 +45,7 @@ def header(d):
     f=font(20,True); d.text((29,28),"X",font=f,fill=(255,255,255))
     text(d,66,22,"Xscanner",18,INK,True); text(d,66,44,"Network scanner for mobile",12,MUTED)
     d.rounded_rectangle([W-76,28,W-16,52],radius=12,fill=SOFT)
-    text(d,W-66,33,"v0.1.0",11,TEAL)
+    text(d,W-66,33,"v0.1.2",11,TEAL)
     return 76
 def nav(d,sel):
     y=H-76
@@ -78,48 +78,45 @@ def base(sel):
     img=Image.new('RGB',(W,H),BG); d=ImageDraw.Draw(img)
     y=header(d); nav(d,sel); return img,d,y
 
-# HOME
+# HOME (simple: status + big Scan + recent)
 img,d,y=base("Home")
-top=y; cy=card(d,y,292)
-y=text(d,32,cy,"Scan from your network scanner",20,INK,True)+6
-y=text(d,32,y,"For eSCL / AirScan / Mopria-compatible scanners and multifunction printers on the same Wi-Fi. Support depends on the model and protocol \u2014 not every brand or model works, and USB-only or WIA/TWAIN devices are not supported in this version.",13,MUTED)+10
-y=button(d,y,"Find scanners on Wi-Fi"); y=button(d,y,"Connect by IP address",False); y=button(d,y,"Import an image instead",False)
-y=top+292+12; top=y; cy=card(d,y,76)
-y=text(d,32,cy,"Current document",15,INK,True)+4
-y=text(d,32,y,"No pages yet. Scan or import an image to start.",13,MUTED)
-y=top+76+12; top=y; cy=card(d,y,92)
+top=y; cy=card(d,y,250)
+y=text(d,32,cy,"Example Office MFP (sample)",18,INK,True)+4
+y=text(d,32,y,"Idle \u00b7 ADF Loaded",13,MUTED)+2
+y=text(d,32,y,"ADF \u00b7 300 DPI \u00b7 Color \u00b7 A4 \u00b7 PDF",13,MUTED)+12
+d.rounded_rectangle([32,y,W-32,y+72],radius=24,fill=TEAL)
+f=font(20,True); tw=d.textlength("Scan",font=f); d.text(((W-tw)/2,y+24),"Scan",font=f,fill=(255,255,255)); y+=84
+y=button(d,y,"Change source / settings",False)
+y=top+250+12; top=y; cy=card(d,y,92)
 y=text(d,32,cy,"Recent documents",15,INK,True)+4
-y=text(d,32,y,"No documents yet. Your recent PDF and image exports will appear here.",13,MUTED)
-y=top+92+12; top=y; cy=card(d,y,116)
-y=text(d,32,cy,"How it works",15,INK,True)+6
-for step in ["1. Connect phone and scanner to the same Wi-Fi.","2. Find the scanner, or enter its IP address.","3. Scan, edit pages, then export PDF, JPEG or PNG."]:
-    y=text(d,32,y,step,13,MUTED)+4
-y=top+116+12; top=y; cy=card(d,y,68)
-text(d,32,cy,"Tip: if discovery finds nothing, turn off VPN, check the scanner is awake, and try manual IP.",12,MUTED,width=476)
+y=text(d,32,y,"No documents yet. Your scans will appear here.",13,MUTED)
 img.save(f"{OUT}/home.png")
 
-# SCANNER
+# SCANNER (Scan page: printer, source big options, chips, big Scan)
 img,d,y=base("Scanner")
-top=y; cy=card(d,y,216)
-y=text(d,32,cy,"Find scanners",16,INK,True)+4
-y=text(d,32,y,"Searching this Wi-Fi for eSCL scanners (_uscan / _uscans).",13,MUTED)+8
-y=button(d,y,"Search Wi-Fi")
-d.rounded_rectangle([32,y,W-32,y+58],radius=14,fill=CARD,outline=BORDER)
-text(d,46,y+8,"Example Office MFP (sample)",15,INK,True)
-text(d,46,y+32,"http://192.168.1.50:80/eSCL",12,MUTED)
-y=top+216+12; top=y; cy=card(d,y,496)
-y=text(d,32,cy,"Manual connection",16,INK,True)+4
-y=text(d,32,y,"Use the scanner IP from its panel or your router list.",13,MUTED)+12
-for label,val in [("IP address or hostname","192.168.1.50"),("Port","80")]:
+top=y; cy=card(d,y,150)
+y=text(d,32,cy,"Printer / scanner",15,INK,True)+4
+y=text(d,32,y,"Example Office MFP (sample)",16,INK,True)+2
+y=text(d,32,y,"192.168.1.50:443 \u00b7 Idle \u00b7 ADF Loaded",12,MUTED)+8
+y=button(d,y,"Change printer",False)
+y=top+150+12; top=y; cy=card(d,y,640)
+y=text(d,32,cy,"Scan from",15,INK,True)+10
+for i,(t1,t2,sel) in enumerate([("Flatbed glass","One page on the glass",False),("ADF feeder","Many pages on top",True)]):
+    x=32+i*242
+    d.rounded_rectangle([x,y,x+234,y+84],radius=18,fill=TEAL if sel else CARD,outline=None if sel else BORDER)
+    c=(255,255,255) if sel else INK
+    f=font(15,True); tw=d.textlength(t1,font=f); d.text((x+(234-tw)/2,y+22),t1,font=f,fill=c)
+    f=font(12); tw=d.textlength(t2,font=f); d.text((x+(234-tw)/2,y+46),t2,font=f,fill=c)
+y+=96
+for label,opts,sel in [("Page size",["A4","Letter","Legal","A5"],"A4"),
+                       ("Color mode",["Color","Grayscale","Black & white"],"Color"),
+                       ("DPI",["150","200","300","600"],"300"),
+                       ("Format",["JPEG","PNG","PDF"],"JPEG")]:
     y=text(d,32,y,label,12,MUTED,True)+2
-    d.rounded_rectangle([32,y,W-32,y+48],radius=12,fill=CARD,outline=BORDER)
-    text(d,44,y+14,val,15,INK); y+=60
-y=text(d,32,y,"Connection",12,MUTED,True)+2
-y=chips(d,y,["http","https"],"http")+4
-y=text(d,32,y,"eSCL path",12,MUTED,True)+2
-d.rounded_rectangle([32,y,W-32,y+48],radius=12,fill=CARD,outline=BORDER)
-text(d,44,y+14,"/eSCL",15,INK); y+=60
-y=button(d,y,"Connect")
+    y=chips(d,y,opts,sel)+6
+y=button(d,y,"Advanced",False)
+d.rounded_rectangle([32,y,W-32,y+72],radius=24,fill=TEAL)
+f=font(20,True); tw=d.textlength("Scan",font=f); d.text(((W-tw)/2,y+24),"Scan",font=f,fill=(255,255,255))
 img.save(f"{OUT}/scanner.png")
 
 # SCAN (settings + progress state)
@@ -181,25 +178,30 @@ for label,val in [("Crop left",0),("Brightness",100),("Contrast",100)]:
 y=button(d,y,"Save PDF to Downloads"); y=button(d,y,"Share PDF",False)
 img.save(f"{OUT}/edit.png")
 
-# SETTINGS
+# SETTINGS (setup first)
 img,d,y=base("Settings")
-top=y; cy=card(d,y,176)
-y=text(d,32,cy,"App",15,INK,True)+4
-y=text(d,32,y,"Xscanner For Mobile v0.1.0",13,MUTED)+2
-y=text(d,32,y,"Updates are checked on open from GitHub Releases. No account, no server, documents stay on this phone unless you share them.",13,MUTED)+8
-y=button(d,y,"Check for update")
-y=top+176+12; top=y; cy=card(d,y,224)
-y=text(d,32,cy,"Scanner support — honest limits",15,INK,True)+6
-for line in ["Works with network scanners that expose eSCL / AirScan / Mopria Scan.",
-             "Support depends on model and firmware; no brand is universally guaranteed.",
-             "USB-only scanners and Windows WIA/TWAIN drivers do not work directly on Android.",
-             "OCR and searchable PDF are planned for a later phase, not in this version."]:
-    y=text(d,32,y,"•  "+line,13,MUTED)+6
-y=top+224+12; top=y; cy=card(d,y,124)
-y=text(d,32,cy,"Open-source licences",15,INK,True)+6
-y=text(d,32,y,"Kotlin standard library — Apache License 2.0. Android platform APIs — Apache License 2.0. No paid SDKs, no vendor scanner SDKs, no cloud OCR.",13,MUTED)+8
-y=top+124+12; top=y; cy=card(d,y,164)
-y=text(d,32,cy,"Data",15,INK,True)+4
-y=button(d,y,"Clear scan history",False); y=button(d,y,"Clear current document",False)
+top=y; cy=card(d,y,150)
+y=text(d,32,cy,"Connected printer / scanner",15,INK,True)+4
+y=text(d,32,y,"Example Office MFP (sample)",14,INK)+2
+y=text(d,32,y,"https://192.168.1.50:443/eSCL",12,MUTED)+2
+y=text(d,32,y,"Status: Idle \u00b7 ADF Loaded",13,MUTED)+8
+y=button(d,y,"Refresh status",False)
+y=top+150+12; top=y; cy=card(d,y,210)
+y=text(d,32,cy,"Find printers / scanners",16,INK,True)+4
+y=text(d,32,y,"Searching this Wi-Fi for eSCL scanners. One entry per device (best connection kept).",13,MUTED)+8
+y=button(d,y,"Search Wi-Fi")
+d.rounded_rectangle([32,y,W-32,y+58],radius=14,fill=CARD,outline=BORDER)
+text(d,46,y+8,"Example Office MFP (sample)",15,INK,True)
+text(d,46,y+32,"https://192.168.1.50:443/eSCL",12,MUTED)
+y=top+210+12; top=y; cy=card(d,y,300)
+y=text(d,32,cy,"Manual connection",16,INK,True)+4
+y=text(d,32,y,"Use the printer IP from its panel or your router list.",13,MUTED)+12
+for label,val in [("IP address or hostname","192.168.1.50"),("Port","443")]:
+    y=text(d,32,y,label,12,MUTED,True)+2
+    d.rounded_rectangle([32,y,W-32,y+48],radius=12,fill=CARD,outline=BORDER)
+    text(d,44,y+14,val,15,INK); y+=60
+y=text(d,32,y,"Connection",12,MUTED,True)+2
+y=chips(d,y,["https","http"],"https")+4
+y=button(d,y,"Connect")
 img.save(f"{OUT}/settings.png")
 print("renders:",sorted(os.listdir(OUT)))

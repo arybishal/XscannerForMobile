@@ -28,7 +28,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.1.0"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.1.2"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private val BG = Color.parseColor("#F6F7FB")
@@ -56,7 +56,7 @@ class MainActivity : Activity() {
     private var scanning = false
 
     // manual form state
-    private var mHost = ""; private var mPort = "80"; private var mScheme = "http"
+    private var mHost = ""; private var mPort = "443"; private var mScheme = "https"
     private var mPath = "/eSCL"; private var mSelfSigned = false
 
     // discovery
@@ -71,11 +71,15 @@ class MainActivity : Activity() {
     private var pages = mutableListOf<PageItem>()
     private var selected = 0
     private var updateChecked = false
+    private var advancedOpen = false
+    private var lastScanFailed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pages = Store.loadSession(this)
+        loadSaved()
         render()
+        endpoint?.let { connect(it, silent = true) }  // remember last printer
         if (!updateChecked) { updateChecked = true; checkUpdate(manual = false) }
     }
     override fun onDestroy() { stopDiscovery(); super.onDestroy() }
@@ -113,6 +117,12 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(8) }
             setOnClickListener { pressAnim(this); onClick() }
+        }
+    private fun bigBtn(text: String, onClick: () -> Unit): Button =
+        btn(text, true, onClick).apply {
+            textSize = 20f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(72)).apply { topMargin = dp(12) }
         }
     private fun pressAnim(v: View) {
         v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90).withEndAction {
@@ -223,6 +233,7 @@ class MainActivity : Activity() {
 
     // ---------- shell ----------
     private fun render() {
+        saveSaved()
         val root = FrameLayout(this).apply { setBackgroundColor(BG) }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -277,80 +288,204 @@ class MainActivity : Activity() {
         )
         items.forEach { (scr, icon, label) ->
             val sel = screen == scr
+            // Equal-weight outer cell; the selected pill is an inner container
+            // inset by 4dp so it can never overflow the nav or clip the label.
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                background = if (sel) roundBg(TEAL_SOFT, 24) else null
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 setOnClickListener { pressAnim(this); screen = scr; render() }
             }
-            cell.addView(ImageView(this).apply {
+            val pill = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                background = if (sel) roundBg(TEAL_SOFT, 24) else null
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                ).apply { leftMargin = dp(4); rightMargin = dp(4); topMargin = dp(2); bottomMargin = dp(2) }
+            }
+            pill.addView(ImageView(this).apply {
                 setImageResource(icon)
                 setColorFilter(if (sel) TEAL else MUTED)
-                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                }
             })
-            cell.addView(tv(label, 11f, if (sel) TEAL else MUTED, sel))
+            pill.addView(tv(label, 11f, if (sel) TEAL else MUTED, sel).apply {
+                gravity = Gravity.CENTER
+                setSingleLine(true)
+                includeFontPadding = false
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { gravity = Gravity.CENTER_HORIZONTAL }
+            })
+            cell.addView(pill)
             nav.addView(cell)
         }
         return nav
     }
 
+    private fun saveSaved() {
+        val e = getSharedPreferences("xscanner", MODE_PRIVATE).edit()
+        endpoint?.let { e.putString("host", it.host).putInt("port", it.port)
+            .putString("scheme", it.scheme).putString("path", it.path)
+            .putString("name", it.name).putBoolean("selfSigned", it.allowSelfSigned) }
+        e.putString("source", choice.source).putInt("dpi", choice.dpi)
+            .putString("color", choice.colorMode).putString("format", choice.format)
+            .putString("page", choice.pageName).putInt("w", choice.width300)
+            .putInt("h", choice.height300).putBoolean("duplex", choice.duplex).apply()
+    }
+    private fun loadSaved() {
+        val pr = getSharedPreferences("xscanner", MODE_PRIVATE)
+        pr.getString("host", null)?.let { host ->
+            endpoint = ScannerEndpoint(pr.getString("name", "Scanner") ?: "Scanner", host,
+                pr.getInt("port", 443), pr.getString("scheme", "https") ?: "https",
+                pr.getString("path", "/eSCL") ?: "/eSCL", pr.getBoolean("selfSigned", true))
+        }
+        choice.source = pr.getString("source", "Flatbed") ?: "Flatbed"
+        choice.dpi = pr.getInt("dpi", 300); choice.colorMode = pr.getString("color", "RGB24") ?: "RGB24"
+        choice.format = pr.getString("format", "image/jpeg") ?: "image/jpeg"
+        choice.pageName = pr.getString("page", "A4") ?: "A4"
+        choice.width300 = pr.getInt("w", 2480); choice.height300 = pr.getInt("h", 3508)
+        choice.duplex = pr.getBoolean("duplex", false)
+    }
+
     // ---------- Home ----------
     private fun home(col: LinearLayout) {
         col.addView(card().apply {
-            addView(tv("Scan from your network scanner", 20f, INK, true))
-            addView(tv("For eSCL / AirScan / Mopria-compatible scanners and multifunction printers " +
-                "on the same Wi-Fi. Support depends on the model and protocol — not every brand " +
-                "or model works, and USB-only or WIA/TWAIN devices are not supported in this version.",
-                13f, MUTED).apply { setPadding(0, dp(6), 0, 0) })
-            addView(btn("Find scanners on Wi-Fi") { screen = Screen.SCANNER; render(); startDiscovery() })
-            addView(btn("Connect by IP address", false) { screen = Screen.SCANNER; render() })
-            addView(btn("Import an image instead", false) { importImage() })
+            val ep = endpoint
+            if (ep == null) {
+                addView(tv("No scanner connected", 18f, INK, true))
+                addView(tv("Set up your printer/scanner once in Settings, then scan here with one tap.",
+                    13f, MUTED).apply { setPadding(0, dp(6), 0, 0) })
+                addView(bigBtn("Set up scanner") { screen = Screen.SETTINGS; render() })
+            } else {
+                addView(tv(caps?.makeModel?.ifEmpty { ep.name } ?: ep.name, 18f, INK, true))
+                addView(tv(status?.human() ?: "Connected", 13f, MUTED)
+                    .apply { setPadding(0, dp(4), 0, 0) })
+                addView(tv("${choice.source} · ${choice.dpi} DPI · ${colorLabel(choice.colorMode)} · " +
+                    "${choice.pageName} · PDF", 13f, MUTED))
+                addView(bigBtn("Scan") { startScan() })
+                if (lastScanFailed) addView(btn("Retry scan", false) { startScan() })
+                addView(btn("Change source / settings", false) { screen = Screen.SCANNER; render() })
+            }
         })
-        endpoint?.let { ep ->
-            col.addView(card().apply {
-                addView(tv("Connected scanner", 15f, INK, true))
-                addView(tv(ep.label(), 13f, MUTED))
-                caps?.makeModel?.takeIf { it.isNotEmpty() }?.let { addView(tv(it, 13f, MUTED)) }
-                status?.let { addView(tv("Status: ${it.human()}", 13f, MUTED)) }
-                addView(btn("Scan settings") { screen = Screen.SCANNER; render() })
-            })
-        }
-        col.addView(card().apply {
+        if (pages.isNotEmpty()) col.addView(card().apply {
             addView(tv("Current document", 15f, INK, true))
-            addView(tv(if (pages.isEmpty()) "No pages yet. Scan or import an image to start."
-                       else "${pages.size} page(s) ready to edit and export.", 13f, MUTED))
-            if (pages.isNotEmpty()) addView(btn("Edit & export pages") { screen = Screen.EDIT; render() })
+            addView(tv("${pages.size} page(s) ready to edit and export.", 13f, MUTED))
+            addView(btn("Edit & export pages") { screen = Screen.EDIT; render() })
         })
         val hist = Store.loadHistory(this).take(3)
         col.addView(card().apply {
             addView(tv("Recent documents", 15f, INK, true))
-            if (hist.isEmpty()) {
-                addView(tv("No documents yet. Your recent PDF and image exports will appear here.",
-                    13f, MUTED).apply { setPadding(0, dp(4), 0, 0) })
-            } else hist.forEach { h ->
+            if (hist.isEmpty()) addView(tv("No documents yet. Your scans will appear here.",
+                13f, MUTED).apply { setPadding(0, dp(4), 0, 0) })
+            else hist.forEach { h ->
                 addView(tv("${h.format} · ${h.pages} page(s) · ${Store.humanTime(h.time)}", 13f, MUTED)
                     .apply { setPadding(0, dp(4), 0, 0) })
             }
             if (hist.isNotEmpty()) addView(btn("View history", false) { screen = Screen.HISTORY; render() })
         })
-        col.addView(card().apply {
-            addView(tv("How it works", 15f, INK, true))
-            addView(tv("1. Connect phone and scanner to the same Wi-Fi.\n" +
-                "2. Find the scanner, or enter its IP address.\n" +
-                "3. Scan, edit pages, then export PDF, JPEG or PNG.",
-                13f, MUTED).apply { setPadding(0, dp(6), 0, 0) })
-        })
-        col.addView(card().apply {
-            addView(tv("Tip: if discovery finds nothing, turn off VPN, check the scanner is awake, " +
-                "and try manual IP — many office/guest networks block discovery.", 12f, MUTED))
-        })
     }
 
     // ---------- Scanner ----------
     private fun scannerScreen(col: LinearLayout) {
+        val ep = endpoint; val cp = caps
         col.addView(card().apply {
-            addView(tv("Find scanners", 16f, INK, true))
-            addView(tv("Searching this Wi-Fi for eSCL scanners (_uscan / _uscans).", 13f, MUTED))
+            addView(tv("Printer / scanner", 15f, INK, true))
+            if (ep == null) {
+                addView(tv("No scanner connected yet.", 13f, MUTED).apply { setPadding(0, dp(4), 0, 0) })
+                addView(btn("Set up in Settings") { screen = Screen.SETTINGS; render() })
+            } else {
+                addView(tv(cp?.makeModel?.ifEmpty { ep.name } ?: ep.name, 16f, INK, true)
+                    .apply { setPadding(0, dp(4), 0, 0) })
+                addView(tv("${ep.host}:${ep.port} · ${status?.human() ?: "Connected"}", 12f, MUTED))
+                addView(btn("Change printer", false) { screen = Screen.SETTINGS; render() })
+            }
+        })
+        if (ep == null || cp == null) return
+        col.addView(card().apply {
+            addView(tv("Scan from", 15f, INK, true))
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            }
+            listOf("Flatbed" to "Flatbed glass\nOne page on the glass",
+                   "ADF" to "ADF feeder\nMany pages on top").forEachIndexed { i, (src, label) ->
+                val available = cp.sources().contains(src)
+                val sel = choice.source == src
+                val opt = TextView(this@MainActivity).apply {
+                    text = label + if (available) "" else "\n(not available)"
+                    textSize = 15f; gravity = Gravity.CENTER
+                    setTextColor(if (sel) Color.WHITE else if (available) INK else MUTED)
+                    if (sel) setTypeface(typeface, Typeface.BOLD)
+                    background = roundBg(if (sel) TEAL else Color.WHITE, 18, if (sel) null else BORDER)
+                    setPadding(dp(10), dp(18), dp(10), dp(18)); minHeight = dp(84)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(84), 1f).apply {
+                        if (i == 0) rightMargin = dp(6) else leftMargin = dp(6)
+                    }
+                    if (available) setOnClickListener {
+                        pressAnim(this); choice.source = src
+                        choice.dpi = cp.clampDpi(src, choice.dpi); render()
+                    }
+                }
+                row.addView(opt)
+            }
+            addView(row)
+            addView(tv("Page size", 12f, MUTED, true).apply { setPadding(0, dp(14), 0, 0) })
+            val sizes = pageSizes(cp)
+            addView(chipRow(sizes.map { it.first }, choice.pageName) { picked ->
+                val z = sizes.first { it.first == picked }
+                choice.pageName = z.first; choice.width300 = z.second; choice.height300 = z.third
+                render()
+            })
+            addView(tv("Color mode", 12f, MUTED, true))
+            addView(chipRow(cp.colorModes.map { colorLabel(it) }, colorLabel(choice.colorMode)) { picked ->
+                choice.colorMode = cp.colorModes.first { colorLabel(it) == picked }; render()
+            })
+            addView(tv("DPI", 12f, MUTED, true))
+            addView(chipRow(cp.resolutionsFor(choice.source).map { it.toString() },
+                cp.clampDpi(choice.source, choice.dpi).toString()) {
+                choice.dpi = it.toInt(); render()
+            })
+            addView(tv("Format", 12f, MUTED, true))
+            addView(chipRow(cp.imageFormats().map { formatLabel(it) }, formatLabel(choice.format)) { picked ->
+                choice.format = cp.imageFormats().first { formatLabel(it) == picked }; render()
+            })
+            addView(btn(if (advancedOpen) "Hide advanced" else "Advanced", false) {
+                advancedOpen = !advancedOpen; render()
+            })
+            if (advancedOpen) {
+                if (cp.duplex && choice.source == "ADF")
+                    addView(toggleRow("Duplex (both sides)", "Scanner advertises duplex ADF.",
+                        choice.duplex) { choice.duplex = it })
+                addView(btn("Refresh status", false) { refreshStatus() })
+                status?.problem()?.let { addView(tv(it, 13f, AMBER)) }
+            }
+            addView(bigBtn("Scan") { startScan() })
+            if (lastScanFailed) addView(btn("Retry scan", false) { startScan() })
+        })
+    }
+
+    // Printer/scanner setup lives in Settings only.
+    private fun setupCards(col: LinearLayout) {
+        endpoint?.let { ep ->
+            col.addView(card().apply {
+                addView(tv("Connected printer / scanner", 15f, INK, true))
+                addView(tv(caps?.makeModel?.ifEmpty { ep.name } ?: ep.name, 14f, INK)
+                    .apply { setPadding(0, dp(4), 0, 0) })
+                addView(tv("${ep.scheme}://${ep.host}:${ep.port}${ep.path}", 12f, MUTED))
+                status?.let { addView(tv("Status: ${it.human()}", 13f, MUTED)) }
+                addView(btn("Refresh status", false) { refreshStatus() })
+                addView(btn("Disconnect", false) {
+                    endpoint = null; caps = null; status = null; render()
+                })
+            })
+        }
+        col.addView(card().apply {
+            addView(tv("Find printers / scanners", 16f, INK, true))
+            addView(tv("Searching this Wi-Fi for eSCL scanners. One entry per device " +
+                "(best connection kept).", 13f, MUTED))
             if (discovering) addView(btn("Stop searching", false) { stopDiscovery(); render() })
             else addView(btn("Search Wi-Fi") { startDiscovery() })
             if (discovered.isEmpty() && !discovering)
@@ -372,60 +507,21 @@ class MainActivity : Activity() {
         })
         col.addView(card().apply {
             addView(tv("Manual connection", 16f, INK, true))
-            addView(tv("Use the scanner IP from its panel or your router list.", 13f, MUTED)
+            addView(tv("Use the printer IP from its panel or your router list.", 13f, MUTED)
                 .apply { setPadding(0, 0, 0, dp(10)) })
             addView(field("IP address or hostname", mHost, "192.168.1.50") { mHost = it })
-            addView(field("Port", mPort, "80", numeric = true) { mPort = it })
+            addView(field("Port", mPort, "443", numeric = true) { mPort = it })
             addView(tv("Connection", 12f, MUTED, true))
-            addView(chipRow(listOf("http", "https"), mScheme) { mScheme = it; render() })
+            addView(chipRow(listOf("https", "http"), mScheme) { mScheme = it; render() })
             addView(field("eSCL path", mPath, "/eSCL") { mPath = it })
             addView(toggleRow("Allow self-signed certificate",
                 "Only for your own scanner on your LAN, if https fails.", mSelfSigned) { mSelfSigned = it })
             addView(btn("Connect") {
                 if (mHost.isBlank()) { showBanner("Enter the scanner IP address first.", true); return@btn }
-                connect(ScannerEndpoint("Scanner", mHost.trim(), mPort.toIntOrNull() ?: 80,
+                connect(ScannerEndpoint("Scanner", mHost.trim(), mPort.toIntOrNull() ?: 443,
                     mScheme, mPath.ifBlank { "/eSCL" }, mSelfSigned))
             })
         })
-        val ep = endpoint; val cp = caps
-        if (ep != null && cp != null) {
-            col.addView(card().apply {
-                addView(tv(cp.makeModel.ifEmpty { ep.name }, 16f, INK, true))
-                addView(tv(ep.label(), 12f, MUTED))
-                status?.let { addView(tv("Status: ${it.human()}", 13f, MUTED)) }
-                status?.problem()?.let { addView(tv(it, 13f, AMBER).apply { setPadding(0, dp(4), 0, 0) }) }
-                addView(btn("Refresh status", false) { refreshStatus() })
-            })
-            col.addView(card().apply {
-                addView(tv("Scan settings", 16f, INK, true))
-                addView(tv("Only options this scanner advertises are shown.", 12f, MUTED))
-                addView(tv("Source", 12f, MUTED, true).apply { setPadding(0, dp(10), 0, 0) })
-                addView(chipRow(cp.sources(), choice.source) { choice.source = it; render() })
-                if (cp.duplex && choice.source == "ADF")
-                    addView(toggleRow("Duplex (both sides)", "Scanner advertises duplex ADF.",
-                        choice.duplex) { choice.duplex = it })
-                addView(tv("Resolution (DPI)", 12f, MUTED, true))
-                addView(chipRow(cp.resolutions.map { it.toString() }, choice.dpi.toString()) {
-                    choice.dpi = it.toInt(); render()
-                })
-                addView(tv("Color", 12f, MUTED, true))
-                addView(chipRow(cp.colorModes.map { colorLabel(it) }, colorLabel(choice.colorMode)) { picked ->
-                    choice.colorMode = cp.colorModes.first { colorLabel(it) == picked }; render()
-                })
-                addView(tv("Page size", 12f, MUTED, true))
-                val sizes = pageSizes(cp)
-                addView(chipRow(sizes.map { it.first }, choice.pageName) { picked ->
-                    val s = sizes.first { it.first == picked }
-                    choice.pageName = s.first; choice.width300 = s.second; choice.height300 = s.third
-                    render()
-                })
-                addView(tv("Scanner sends", 12f, MUTED, true))
-                addView(chipRow(cp.imageFormats().map { formatLabel(it) }, formatLabel(choice.format)) { picked ->
-                    choice.format = cp.imageFormats().first { formatLabel(it) == picked }; render()
-                })
-                addView(btn(if (choice.source == "ADF") "Scan all pages (ADF)" else "Scan page") { startScan() })
-            })
-        }
     }
     private fun colorLabel(m: String): String = when (m) {
         "RGB24" -> "Color"; "Grayscale8" -> "Grayscale"; "BlackAndWhite1" -> "Black & white"; else -> m
@@ -445,8 +541,8 @@ class MainActivity : Activity() {
         return out
     }
 
-    private fun connect(ep: ScannerEndpoint) {
-        busy = true; busyText = "Connecting to ${ep.host}…"; banner = null; render()
+    private fun connect(ep: ScannerEndpoint, silent: Boolean = false) {
+        if (!silent) { busy = true; busyText = "Connecting to ${ep.host}…"; banner = null; render() }
         io.execute {
             try {
                 val c = Escl.capabilities(ep)
@@ -454,24 +550,37 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     endpoint = ep; caps = c; status = s; busy = false
                     // capability-driven defaults
-                    choice.source = c.sources().first()
-                    choice.dpi = when {
-                        c.resolutions.contains(300) -> 300
-                        c.resolutions.isNotEmpty() -> c.resolutions.minByOrNull { kotlin.math.abs(it - 300) } ?: 300
-                        else -> 300
+                    if (!silent) {
+                        val adfLoaded = s?.adfState?.contains("Loaded", true) == true
+                        choice.source = when {
+                            c.hasAdf && adfLoaded -> "ADF"
+                            c.hasPlaten -> "Flatbed"
+                            else -> c.sources().first()
+                        }
+                        choice.dpi = c.clampDpi(choice.source, 300)
+                        choice.duplex = false
+                    } else {
+                        if (!c.sources().contains(choice.source)) choice.source = c.sources().first()
+                        choice.dpi = c.clampDpi(choice.source, choice.dpi)
+                        if (!c.duplex) choice.duplex = false
                     }
                     choice.colorMode = if (c.colorModes.contains("RGB24")) "RGB24" else c.colorModes.first()
-                    choice.format = c.imageFormats().first()
+                    choice.format = if (c.formats.contains("image/jpeg")) "image/jpeg" else c.imageFormats().first()
                     val sizes = pageSizes(c)
                     val a4 = sizes.firstOrNull { it.first == "A4" } ?: sizes.first()
                     choice.pageName = a4.first; choice.width300 = a4.second; choice.height300 = a4.third
                     if (ep.name == "Scanner" && c.makeModel.isNotEmpty()) ep.name = c.makeModel
+                    if (silent) { render(); return@runOnUiThread }
+                    screen = Screen.SCANNER
                     showBanner("Connected. ${c.sources().joinToString(" + ")}" +
                         (if (c.duplex) ", duplex" else "") +
                         ", up to ${c.resolutions.maxOrNull() ?: "?"} DPI.")
                 }
             } catch (e: Exception) {
-                runOnUiThread { busy = false; showBanner(e.message ?: "Connection failed.", true) }
+                runOnUiThread { busy = false
+                    if (silent) showBanner("Last printer ${ep.host} is offline or asleep. " +
+                        "Wake it, check Wi-Fi, or set up again in Settings.", true)
+                    else showBanner(e.message ?: "Connection failed.", true) }
             }
         }
     }
@@ -487,14 +596,53 @@ class MainActivity : Activity() {
         }
     }
     private fun startScan() {
-        val ep = endpoint ?: return
-        status?.problem()?.let { if (choice.source == "ADF" && "paper" in it.lowercase()) {
-            showBanner(it, true); return } }
+        val ep = endpoint ?: run {
+            showBanner("No scanner connected. Set up your printer in Settings first.", true)
+            screen = Screen.SETTINGS; render(); return
+        }
+        if (choice.dpi >= 600) {
+            AlertDialog.Builder(this).setTitle("Very high DPI (${choice.dpi})")
+                .setMessage("Files will be huge and scanning slow. 300 DPI is enough for documents and PDF.")
+                .setPositiveButton("Scan anyway") { _, _ -> doScan(ep) }
+                .setNegativeButton("Use 300 DPI") { _, _ ->
+                    choice.dpi = caps?.clampDpi(choice.source, 300) ?: 300; render()
+                }.show()
+            return
+        }
+        doScan(ep)
+    }
+    private fun doScan(ep: ScannerEndpoint) {
+        // Refresh status first: catches ADF empty / busy / offline before job.
+        busy = true; busyText = "Checking scanner…"; banner = null; render()
+        io.execute {
+            val fresh = try { Escl.status(ep) } catch (e: Exception) { null }
+            runOnUiThread {
+                if (fresh != null) status = fresh
+                val prob = status?.problem()
+                when {
+                    fresh == null -> { busy = false; lastScanFailed = true
+                        showBanner("Scanner did not answer — it may be offline or asleep. " +
+                            "Wake it, check same Wi-Fi, then tap Retry scan.", true) }
+                    prob != null && choice.source == "ADF" && "paper" in prob.lowercase() -> {
+                        busy = false; lastScanFailed = true
+                        showBanner("ADF feeder is empty. Load paper on top, or choose " +
+                            "Flatbed glass on the Scan page.", true) }
+                    prob != null && "busy" in prob.lowercase() -> { busy = false; lastScanFailed = true
+                        showBanner("Scanner is busy with another job. Wait a moment, then Retry.", true) }
+                    prob != null && "jam" in prob.lowercase() -> { busy = false; lastScanFailed = true
+                        showBanner("Paper jam. Clear it on the printer, then Retry.", true) }
+                    else -> beginScan(ep)
+                }
+            }
+        }
+    }
+    private fun beginScan(ep: ScannerEndpoint) {
         busy = true; scanning = true; busyText = "Starting scan…"; banner = null; render()
         val before = pages.size
         io.execute {
             try {
-                val n = Escl.scan(ep, choice,
+                choice.dpi = caps?.clampDpi(choice.source, choice.dpi) ?: choice.dpi
+                val n = Escl.scan(ep, choice, caps,
                     onProgress = { msg -> runOnUiThread { busyText = msg; render() } },
                     onPage = { bytes, ct ->
                         val page = Store.addPageBytes(this, bytes, ct)
@@ -504,14 +652,17 @@ class MainActivity : Activity() {
                         }
                     })
                 runOnUiThread {
-                    busy = false; scanning = false; screen = Screen.EDIT
+                    busy = false; scanning = false; lastScanFailed = false; screen = Screen.EDIT
                     showBanner("Scan complete: $n page(s) added (${pages.size} total). Edit and export below.")
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    busy = false; scanning = false
+                    busy = false; scanning = false; lastScanFailed = true
                     if (pages.size > before) screen = Screen.EDIT
-                    showBanner(e.message ?: "Scan failed.", true)
+                    val kept = if (pages.size > before)
+                        " ${pages.size - before} page(s) already received were kept." else ""
+                    showBanner((e.message ?: "Scan failed.") + kept +
+                        " Fix the cause, then tap Retry scan.", true)
                 }
             }
         }
@@ -566,11 +717,21 @@ class MainActivity : Activity() {
                 val rs = attrs["rs"]?.toString(Charsets.UTF_8)
                 val path = if (!rs.isNullOrBlank()) "/" + rs.trim('/') else "/eSCL"
                 if (host.isNotEmpty()) runOnUiThread {
-                    if (discovered.none { it.host == host && it.port == i.port }) {
-                        discovered.add(ScannerEndpoint(model, host, i.port, scheme, path,
-                            allowSelfSigned = scheme == "https"))
-                        render()
+                    fun rank(sch: String, port: Int) = when {
+                        sch == "https" && port == 443 -> 0
+                        sch == "http" && port == 80 -> 1
+                        port == 8080 -> 3
+                        sch == "https" -> 2
+                        else -> 4
                     }
+                    val cand = ScannerEndpoint(model, host, i.port, scheme, path,
+                        allowSelfSigned = scheme == "https")
+                    val idx = discovered.indexOfFirst { it.host == host }
+                    if (idx < 0) discovered.add(cand)
+                    else if (rank(scheme, i.port) <
+                             rank(discovered[idx].scheme, discovered[idx].port))
+                        discovered[idx] = cand   // keep best endpoint, hide duplicates
+                    render()
                 }
                 resolveNext(schemeHint)
             }
@@ -806,6 +967,7 @@ class MainActivity : Activity() {
 
     // ---------- Settings + updater ----------
     private fun settingsScreen(col: LinearLayout) {
+        setupCards(col)
         col.addView(card().apply {
             addView(tv("App", 15f, INK, true))
             addView(tv("Xscanner For Mobile v$VERSION", 13f, MUTED))
