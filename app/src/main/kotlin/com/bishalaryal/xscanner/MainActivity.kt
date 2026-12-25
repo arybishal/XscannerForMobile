@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -34,7 +35,7 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.1.8"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.1.9"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -102,6 +103,11 @@ class MainActivity : Activity() {
 
     private var pages = mutableListOf<PageItem>()
     private var selected = 0
+    // Pages bitmap lifecycle: decode off the UI thread, recycle the previous
+    // screen's bitmaps after the new tree is shown. Without this every
+    // render leaked a preview+crop+thumbnails until OOM closed the app.
+    private var editGen = 0
+    private var shownBitmaps = mutableListOf<Bitmap>()
     private var updateChecked = false
     private var updateTag = ""; private var updateUrl = ""; private var updateNotes = ""
     private var updateDismissed = false
@@ -134,7 +140,32 @@ class MainActivity : Activity() {
             checkUpdate(manual = false)
         if (System.currentTimeMillis() - lastSavedCheckAt > 20_000L) checkSavedScanners()
     }
-    override fun onDestroy() { savedHandler.removeCallbacks(savedCheckRunnable); stopDiscovery(); super.onDestroy() }
+    override fun onDestroy() {
+        savedHandler.removeCallbacks(savedCheckRunnable); stopDiscovery()
+        editGen++; shownBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+        shownBitmaps.clear(); super.onDestroy()
+    }
+    private fun recycleLater(bitmaps: List<Bitmap>) {
+        if (bitmaps.isEmpty()) return
+        Handler(Looper.getMainLooper()).postDelayed({
+            bitmaps.forEach { if (!it.isRecycled && it !in shownBitmaps) it.recycle() }
+        }, 700L)
+    }
+    /** Async page bitmap into an ImageView; stale results are recycled. */
+    private fun loadPageBitmap(iv: ImageView, page: PageItem, maxDim: Int,
+                               gen: Int, collect: MutableList<Bitmap>) {
+        io.execute {
+            val bmp = try {
+                Store.renderPage(page, maxDim, applyScale = false)
+            } catch (_: Throwable) { null }
+            runOnUiThread {
+                if (bmp == null) return@runOnUiThread
+                if (gen != editGen || isFinishing || isDestroyed) {
+                    if (!bmp.isRecycled) bmp.recycle()
+                } else { collect.add(bmp); iv.setImageBitmap(bmp) }
+            }
+        }
+    }
     override fun onBackPressed() {
         if (screen != Screen.HOME) { screen = Screen.HOME; render() } else super.onBackPressed()
     }
@@ -343,12 +374,31 @@ class MainActivity : Activity() {
                 Escl.cancelRequested = true; busyText = "Cancelling…"; render()
             })
         })
-        when (screen) {
-            Screen.HOME -> home(col)
-            Screen.SCANNER -> scannerScreen(col)
-            Screen.EDIT -> editScreen(col)
-            Screen.HISTORY -> historyScreen(col)
-            Screen.SETTINGS -> settingsScreen(col)
+        if (screen != Screen.EDIT && shownBitmaps.isNotEmpty()) {
+            editGen++; recycleLater(shownBitmaps.toList()); shownBitmaps.clear()
+        }
+        try {
+            when (screen) {
+                Screen.HOME -> home(col)
+                Screen.SCANNER -> scannerScreen(col)
+                Screen.EDIT -> editScreen(col)
+                Screen.HISTORY -> historyScreen(col)
+                Screen.SETTINGS -> settingsScreen(col)
+            }
+        } catch (e: Throwable) {
+            // Last line of defence: a bad page/screen must not close the app.
+            if (e is OutOfMemoryError) System.gc()
+            col.addView(card().apply {
+                addView(tv("This screen could not be shown", 15f, INK, true))
+                addView(tv("Your pages are saved. Go Home and try again; " +
+                    "if it repeats, export or clear the document.", 12f, MUTED))
+                addView(btn("Go Home") { screen = Screen.HOME; render() })
+                if (pages.isNotEmpty()) addView(btn("Clear document", false) {
+                    pages.forEach { File(it.file).delete() }; pages.clear()
+                    selected = 0; Store.saveSession(this@MainActivity, pages)
+                    screen = Screen.HOME; render()
+                })
+            })
         }
         scroll.addView(col)
         root.addView(scroll)
@@ -1166,6 +1216,9 @@ class MainActivity : Activity() {
         }
     }
     private fun editScreen(col: LinearLayout) {
+        editGen++; val gen = editGen
+        val newBitmaps = mutableListOf<Bitmap>()
+        recycleLater(shownBitmaps.toList()); shownBitmaps = newBitmaps
         if (pages.isEmpty()) {
             col.addView(card().apply {
                 addView(tv("No pages yet", 16f, INK, true))
@@ -1213,11 +1266,11 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            val bmp = Store.renderPage(p, 220)
             cell.addView(ImageView(this).apply {
-                if (bmp != null) setImageBitmap(bmp)
                 scaleType = ImageView.ScaleType.CENTER_CROP
+                background = roundBg(TEAL_SOFT, 8)
                 layoutParams = LinearLayout.LayoutParams(dp(60), dp(80))
+                loadPageBitmap(this, p, 160, gen, newBitmaps)
             })
             cell.addView(tv("Page ${i + 1}", 11f, if (i == selected) TEAL else MUTED, i == selected))
             thumbs.addView(cell)
@@ -1250,9 +1303,8 @@ class MainActivity : Activity() {
             addView(btn("Share PDF", false) { exportPdf(share = true) })
         })
         col.addView(card().apply {
-            val bmp = Store.renderPage(page, 1100)
             addView(ImageView(this@MainActivity).apply {
-                if (bmp != null) setImageBitmap(bmp)
+                loadPageBitmap(this, page, 800, gen, newBitmaps)
                 adjustViewBounds = true
                 // Resize scale is visible here: smaller = margins, larger = zoomed crop.
                 scaleType = if (page.scale > 1f) ImageView.ScaleType.CENTER_CROP
@@ -1317,8 +1369,11 @@ class MainActivity : Activity() {
             addView(tv("Crop page ${selected + 1}", 15f, INK, true))
             addView(tv("Drag the corners or edges, or drag inside the box to move it.",
                 12f, MUTED).apply { setPadding(0, dp(4), 0, dp(8)) })
-            val cropBmp = Store.renderPage(page, 900, ignoreCrop = true)
+            val cropBmp = try {
+                Store.renderPage(page, 700, ignoreCrop = true, applyScale = false)
+            } catch (_: Throwable) { null }
             if (cropBmp != null) {
+                newBitmaps.add(cropBmp)
                 val d = displayedCrop(page)
                 addView(CropView(this@MainActivity, cropBmp, d[0], d[1], d[2], d[3], TEAL,
                     onDone = { saveRender() })
@@ -1388,7 +1443,11 @@ class MainActivity : Activity() {
     private fun fullScreenPreview() {
         if (pages.isEmpty()) return
         val page = pages[selected.coerceIn(0, pages.lastIndex)]
-        val bmp = Store.renderPage(page, 2000) ?: return
+        val bmp = try {
+            Store.renderPage(page, 1600, applyScale = false)
+        } catch (_: Throwable) { null } ?: run {
+            showBanner("Preview could not be loaded for this page.", true); return
+        }
         val dialog = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         root.addView(ZoomImageView(this, bmp), FrameLayout.LayoutParams(
@@ -1412,6 +1471,7 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM))
         dialog.setContentView(root)
+        dialog.setOnDismissListener { if (!bmp.isRecycled) bmp.recycle() }
         dialog.show()
     }
     private fun saveRender() { Store.saveSession(this, pages); render() }
@@ -1450,7 +1510,7 @@ class MainActivity : Activity() {
                     val where = Store.saveToDownloads(this, file, "application/pdf")
                     runOnUiThread { busy = false; showBanner("PDF saved to $where") }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 runOnUiThread { busy = false; showBanner("PDF export failed: ${e.message}", true) }
             }
         }
@@ -1466,7 +1526,7 @@ class MainActivity : Activity() {
                     endpoint?.name ?: "Imported", snapshot.size,
                     if (png) "PNG" else "JPEG", files.firstOrNull()?.absolutePath ?: ""))
                 runOnUiThread { busy = false; showBanner("${files.size} image(s) saved to Downloads/Xscanner") }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 runOnUiThread { busy = false; showBanner("Export failed: ${e.message}", true) }
             }
         }

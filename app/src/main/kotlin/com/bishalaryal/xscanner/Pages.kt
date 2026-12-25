@@ -94,64 +94,118 @@ object Store {
         val id = System.currentTimeMillis().toString() + "_" + (Math.random() * 10000).toInt()
         val out = File(sessionDir(ctx), "page_$id.jpg")
         return try {
-            ctx.contentResolver.openInputStream(uri)?.use { input ->
-                val bmp = BitmapFactory.decodeStream(input) ?: return null
-                FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+            // Bounds first, then sampled decode: a full-res camera photo
+            // decoded whole can be 100+ MB and OOM-crash the app.
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
             } ?: return null
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 3500) sample *= 2
+            val bmp = ctx.contentResolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null,
+                    BitmapFactory.Options().apply { inSampleSize = sample })
+            } ?: return null
+            try {
+                FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+            } finally { bmp.recycle() }
             PageItem(id, out.absolutePath)
-        } catch (_: Exception) { null }
+        } catch (_: Throwable) { null }
     }
 
     private fun renderPdfFirstPage(pdf: File): Bitmap {
         val fd = ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY)
         val renderer = PdfRenderer(fd)
-        val page = renderer.openPage(0)
-        val scale = 2480f / max(1, page.width)
-        val bmp = Bitmap.createBitmap(2480, (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-        bmp.eraseColor(Color.WHITE)
-        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-        page.close(); renderer.close(); fd.close()
-        return bmp
+        try {
+            val page = renderer.openPage(0)
+            try {
+                val scale = min(2480f / max(1, page.width), 3508f / max(1, page.height))
+                val w = (page.width * scale).toInt().coerceIn(1, 2480)
+                val h = (page.height * scale).toInt().coerceIn(1, 3508)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(Color.WHITE)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                return bmp
+            } finally { page.close() }
+        } finally { renderer.close(); fd.close() }
     }
 
-    /** Decode with edits applied. maxDim caps memory for previews and export. */
-    fun renderPage(p: PageItem, maxDim: Int, ignoreCrop: Boolean = false): Bitmap? {
+    /**
+     * Decode with edits applied. maxDim caps memory for previews and export.
+     * NEVER throws: a corrupt/huge page or OOM retries at half size, then
+     * quarter, then returns null (placeholder) instead of closing the app.
+     * applyScale=false for on-screen previews so Resize 150% cannot inflate
+     * a preview bitmap; export keeps the real output scale.
+     */
+    fun renderPage(p: PageItem, maxDim: Int, ignoreCrop: Boolean = false,
+                   applyScale: Boolean = true): Bitmap? {
+        var dim = maxDim.coerceIn(64, 6000)
+        repeat(3) {
+            try {
+                return renderPageInternal(p, dim, ignoreCrop, applyScale)
+            } catch (_: OutOfMemoryError) {
+                System.gc(); dim /= 2
+            } catch (_: Throwable) {
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun renderPageInternal(p: PageItem, maxDim: Int, ignoreCrop: Boolean,
+                                   applyScale: Boolean): Bitmap? {
+        if (!File(p.file).exists()) return null
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(p.file, opts)
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
         var sample = 1
         while (max(opts.outWidth, opts.outHeight) / (sample * 2) >= maxDim) sample *= 2
-        var bmp = BitmapFactory.decodeFile(p.file, BitmapFactory.Options().apply { inSampleSize = sample })
-            ?: return null
-        // crop
-        val cl = if (ignoreCrop) 0f else p.cropL; val ct = if (ignoreCrop) 0f else p.cropT
-        val cr = if (ignoreCrop) 0f else p.cropR; val cb = if (ignoreCrop) 0f else p.cropB
-        val l = (bmp.width * cl).toInt(); val t = (bmp.height * ct).toInt()
-        val w = (bmp.width * (1 - cl - cr)).toInt().coerceAtLeast(1)
-        val h = (bmp.height * (1 - ct - cb)).toInt().coerceAtLeast(1)
+        // Previews in RGB_565: half the memory of ARGB_8888, plenty for screen.
+        val cfg = if (maxDim <= 1600) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        var bmp = BitmapFactory.decodeFile(p.file, BitmapFactory.Options().apply {
+            inSampleSize = sample; inPreferredConfig = cfg
+        }) ?: return null
+        // crop (fractions clamped so a bad saved value can never make
+        // createBitmap throw with a zero/negative size)
+        fun frac(v: Float) = if (v.isNaN()) 0f else v.coerceIn(0f, 0.9f)
+        val cl = if (ignoreCrop) 0f else frac(p.cropL)
+        val ct = if (ignoreCrop) 0f else frac(p.cropT)
+        val cr = if (ignoreCrop) 0f else frac(p.cropR)
+        val cb = if (ignoreCrop) 0f else frac(p.cropB)
+        val l = (bmp.width * cl).toInt().coerceIn(0, bmp.width - 1)
+        val t = (bmp.height * ct).toInt().coerceIn(0, bmp.height - 1)
+        val w = min((bmp.width * (1 - cl - cr)).toInt(), bmp.width - l).coerceAtLeast(1)
+        val h = min((bmp.height * (1 - ct - cb)).toInt(), bmp.height - t).coerceAtLeast(1)
         if (l > 0 || t > 0 || w < bmp.width || h < bmp.height) {
-            val c = Bitmap.createBitmap(bmp, l.coerceIn(0, bmp.width - 1), t.coerceIn(0, bmp.height - 1),
-                min(w, bmp.width - l), min(h, bmp.height - t))
+            val c = Bitmap.createBitmap(bmp, l, t, w, h)
             if (c !== bmp) { bmp.recycle(); bmp = c }
         }
-        // rotate (90-degree steps) + deskew (fine straighten angle), flattened on white
-        val angle = p.rotation + p.deskew
+        // rotate (90-degree steps) + deskew, flattened on white. Drawn
+        // directly with a matrix: one output bitmap, not three at peak.
+        val angle = p.rotation + (if (p.deskew.isNaN()) 0f else p.deskew.coerceIn(-45f, 45f))
         if (angle % 360f != 0f) {
             val m = Matrix().apply { postRotate(angle) }
-            val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-            if (r !== bmp) {
-                val flat = Bitmap.createBitmap(r.width, r.height, Bitmap.Config.ARGB_8888)
-                val fc = Canvas(flat); fc.drawColor(Color.WHITE); fc.drawBitmap(r, 0f, 0f, null)
-                bmp.recycle(); r.recycle(); bmp = flat
-            }
+            val bounds = RectF(0f, 0f, bmp.width.toFloat(), bmp.height.toFloat())
+            m.mapRect(bounds)
+            val ow = bounds.width().toInt().coerceAtLeast(1)
+            val oh = bounds.height().toInt().coerceAtLeast(1)
+            val flat = Bitmap.createBitmap(ow, oh, bmp.config ?: Bitmap.Config.ARGB_8888)
+            val fc = Canvas(flat); fc.drawColor(Color.WHITE)
+            val draw = Matrix(m).apply { postTranslate(-bounds.left, -bounds.top) }
+            fc.drawBitmap(bmp, draw, Paint(Paint.FILTER_BITMAP_FLAG))
+            bmp.recycle(); bmp = flat
         }
         // brightness / contrast / grayscale
         if (p.brightness != 0 || p.contrast != 0 || p.grayscale) {
-            val out = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
+            val out = Bitmap.createBitmap(bmp.width, bmp.height,
+                bmp.config ?: Bitmap.Config.ARGB_8888)
             val canvas = Canvas(out)
             val cm = ColorMatrix()
             if (p.grayscale) cm.setSaturation(0f)
-            val cScale = 1f + p.contrast / 100f
-            val translate = (-0.5f * cScale + 0.5f + p.brightness / 255f) * 255f
+            val cScale = 1f + p.contrast.coerceIn(-100, 100) / 100f
+            val translate = (-0.5f * cScale + 0.5f +
+                p.brightness.coerceIn(-100, 100) / 255f) * 255f
             val bc = ColorMatrix(floatArrayOf(
                 cScale, 0f, 0f, 0f, translate,
                 0f, cScale, 0f, 0f, translate,
@@ -161,10 +215,11 @@ object Store {
             canvas.drawBitmap(bmp, 0f, 0f, Paint().apply { colorFilter = ColorMatrixColorFilter(cm) })
             bmp.recycle(); bmp = out
         }
-        // resize / output scale (skipped for the crop editor's base image)
-        if (!ignoreCrop && p.scale != 1f) {
-            val sw = (bmp.width * p.scale).toInt().coerceAtLeast(1)
-            val sh = (bmp.height * p.scale).toInt().coerceAtLeast(1)
+        // resize / output scale (export only; previews show it via padding)
+        val scaleF = if (p.scale.isNaN()) 1f else p.scale.coerceIn(0.5f, 1.5f)
+        if (applyScale && !ignoreCrop && scaleF != 1f) {
+            val sw = (bmp.width * scaleF).toInt().coerceAtLeast(1)
+            val sh = (bmp.height * scaleF).toInt().coerceAtLeast(1)
             val scaled = Bitmap.createScaledBitmap(bmp, sw, sh, true)
             if (scaled !== bmp) { bmp.recycle(); bmp = scaled }
         }
