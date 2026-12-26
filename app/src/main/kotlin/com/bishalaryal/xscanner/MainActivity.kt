@@ -11,7 +11,9 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import android.content.res.ColorStateList
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -42,10 +44,14 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.2.3"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.2.4"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
+    // iPhone Liquid Glass System (Views expression, GlassStyle.kt):
+    // one switch + intensity control every glass surface (kit rule).
+    private var glassOn = true
+    private var glassIntensity = 1f // 0.6 low | 1.0 normal | 1.4 high
     private val dark: Boolean get() = when (themeMode) {
         "Dark" -> true; "Light" -> false
         else -> (resources.configuration.uiMode and
@@ -207,16 +213,68 @@ class MainActivity : Activity() {
         }
     }
     override fun onBackPressed() {
+        // One Back press = exactly one step back (to Home); only the
+        // Home/root screen exits. Dialogs and the full-screen editor
+        // consume their own Back before this is reached.
         if (screen != Screen.HOME) { screen = Screen.HOME; render() } else super.onBackPressed()
+    }
+
+    /** AlertDialog with a glass window (kit DialogAlpha, separate
+     *  window = tint + lens rim, never backdrop blur) and theme-true
+     *  text colors, so dialogs match light/dark glass everywhere. */
+    private inner class GlassAlertBuilder : AlertDialog.Builder(this@MainActivity) {
+        override fun show(): AlertDialog {
+            val d = super.show()
+            try {
+                d.window?.setBackgroundDrawable(glassBg(
+                    if (dark) GlassTokens.SURFACE_DARK else GlassTokens.SURFACE_LIGHT,
+                    GlassTokens.DIALOG_ALPHA, GlassTokens.RADIUS_SHEET))
+                fun tint(v: View) {
+                    when (v) {
+                        is Button -> v.setTextColor(TEAL)
+                        is TextView -> v.setTextColor(INK)
+                        is ViewGroup -> for (i in 0 until v.childCount) tint(v.getChildAt(i))
+                    }
+                }
+                d.window?.decorView?.let { tint(it) }
+            } catch (_: Throwable) { /* dialog still usable unstyled */ }
+            return d
+        }
     }
 
     // ---------- small UI helpers ----------
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-    private fun roundBg(color: Int, radius: Int, stroke: Int? = null): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(color); cornerRadius = dp(radius).toFloat()
-            if (stroke != null) setStroke(dp(1), stroke)
+    /**
+     * Liquid Glass surface (kit tokens, GlassStyle.kt). Alpha is chosen
+     * by element kind from the kit table; lens curve/highlight/rim are
+     * drawn by GlassDrawable. Glass off = near-opaque plain surface,
+     * no highlight (kit fallback / kill-switch).
+     */
+    private fun glassBg(color: Int, alpha: Float, radius: Int,
+                        stroke: Int? = null, lens: Boolean = true) =
+        GlassDrawable(color, if (glassOn) alpha else 0.97f,
+            dp(radius).toFloat(), dark, resources.displayMetrics.density,
+            stroke, lens && glassOn, glassIntensity)
+    private fun roundBg(color: Int, radius: Int, stroke: Int? = null): GlassDrawable {
+        val alpha = when (color) {
+            CARD -> GlassTokens.CARD_ALPHA
+            TEAL -> GlassTokens.SELECTED_ALPHA
+            TEAL_SOFT -> GlassTokens.PANEL_ALPHA
+            else -> GlassTokens.PANEL_ALPHA
         }
+        return glassBg(color, alpha, radius, stroke)
+    }
+    /** API 31+ blur for decorative glow layers only — never on content
+     *  the user must read, never per-item in scrolling lists. Guarded
+     *  with try/catch: any failure leaves the plain translucent glow. */
+    private fun applyGlowBlur(v: View) {
+        if (!glassOn || Build.VERSION.SDK_INT < GlassTokens.MIN_BLUR_API) return
+        try {
+            val r = GlassTokens.BLUR_RADIUS_DP * glassIntensity *
+                resources.displayMetrics.density
+            v.setRenderEffect(RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP))
+        } catch (_: Throwable) { /* fallback: unblurred translucent glow */ }
+    }
     private fun tv(text: String, size: Float = 14f, color: Int = INK, bold: Boolean = false): TextView =
         TextView(this).apply {
             this.text = text; textSize = (size - 1.5f).coerceAtLeast(10.5f); setTextColor(color)
@@ -404,7 +462,7 @@ class MainActivity : Activity() {
         wrap.addView(tv(label, 12f, MUTED, true))
         val et = EditText(this).apply {
             setText(value); this.hint = hint; textSize = 13.5f; setTextColor(INK)
-            background = roundBg(CARD, 12, BORDER)
+            background = glassBg(CARD, GlassTokens.CHIP_ALPHA, 12, BORDER)
             setPadding(dp(10), dp(8), dp(10), dp(8)); minHeight = dp(44)
             if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
             layoutParams = LinearLayout.LayoutParams(
@@ -431,6 +489,9 @@ class MainActivity : Activity() {
         if (sub.isNotEmpty()) texts.addView(tv(sub, 12f, MUTED))
         val sw = Switch(this).apply {
             isChecked = value
+            thumbTintList = ColorStateList.valueOf(TEAL)
+            trackTintList = ColorStateList.valueOf(
+                GlassTokens.withAlpha(TEAL, if (value) 0.45f else 0.22f))
             setOnCheckedChangeListener { _, v -> onChange(v) }
         }
         row.addView(texts); row.addView(sw); return row
@@ -438,7 +499,14 @@ class MainActivity : Activity() {
     private fun header(): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), 0, dp(14))
+            // Glass top bar (kit FallbackAlpha + lens rim/highlight).
+            background = glassBg(if (dark) GlassTokens.SURFACE_DARK
+                else GlassTokens.SURFACE_LIGHT,
+                GlassTokens.FALLBACK_ALPHA, GlassTokens.RADIUS_LG)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
         }
         val tile = TextView(this).apply {
             text = "X"; textSize = 16f; gravity = Gravity.CENTER
@@ -474,7 +542,40 @@ class MainActivity : Activity() {
     private fun showBanner(msg: String, error: Boolean = false) {
         banner = msg; bannerError = error; render()
     }
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    /** Glass toast pill (kit: PanelAlpha overlay above the bottom bar,
+     *  auto-dismiss ~2.6s) instead of the system Toast. */
+    private fun toast(msg: String) {
+        try {
+            val decor = window.decorView as? ViewGroup
+                ?: throw IllegalStateException("no decor")
+            decor.findViewWithTag<View>("glassToast")?.let { decor.removeView(it) }
+            val pill = TextView(this).apply {
+                tag = "glassToast"; text = msg; textSize = 13f
+                setTextColor(INK); gravity = Gravity.CENTER
+                background = glassBg(if (dark) GlassTokens.SURFACE_DARK
+                    else GlassTokens.SURFACE_LIGHT,
+                    GlassTokens.PANEL_ALPHA, 24)
+                setPadding(dp(16), dp(10), dp(16), dp(10))
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                    leftMargin = dp(24); rightMargin = dp(24)
+                    bottomMargin = dp(96) + navInset
+                }
+                alpha = 0f
+            }
+            decor.addView(pill)
+            pill.animate().alpha(1f).setDuration(180).start()
+            pill.postDelayed({
+                pill.animate().alpha(0f).setDuration(220)
+                    .withEndAction { (pill.parent as? ViewGroup)?.removeView(pill) }
+                    .start()
+            }, 2600L)
+        } catch (_: Throwable) {
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+    }
 
     // ---------- shell ----------
     private fun render() {
@@ -489,7 +590,21 @@ class MainActivity : Activity() {
         activeScroll?.let { sv -> prevScreen?.let { scrollPositions[it] = sv.scrollY } }
         val sameScreen = prevScreen == screen
         saveSaved()
-        val root = FrameLayout(this).apply { setBackgroundColor(BG) }
+        // Ambient backdrop: faint accent glows behind the translucent
+        // glass so surfaces read as liquid glass, not flat cards.
+        val root = FrameLayout(this).apply {
+            background = AmbientDrawable(BG, TEAL, AMBER, dark)
+        }
+        try {
+            window.statusBarColor = BG
+            window.navigationBarColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= 30) {
+                val c = window.insetsController
+                val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                c?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+            }
+        } catch (_: Throwable) { /* bar colors are cosmetic only */ }
         val scroll = PageScrollView().apply {
             isFillViewport = true
             setOnScrollChangeListener { _, _, y, _, _ -> scrollPositions[screen] = y }
@@ -510,12 +625,14 @@ class MainActivity : Activity() {
                 addView(ProgressBar(this@MainActivity, null,
                     android.R.attr.progressBarStyleHorizontal).apply {
                     max = 100; progress = busyProgress
+                    progressTintList = ColorStateList.valueOf(TEAL)
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, dp(10))
                 })
                 addView(tv("$busyProgress%", 18f, TEAL, true).apply {
                     gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) })
             } else addView(ProgressBar(this@MainActivity).apply {
+                indeterminateTintList = ColorStateList.valueOf(TEAL)
                 layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { gravity = Gravity.CENTER_HORIZONTAL }
             })
             addView(tv(busyText, 14f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) })
@@ -557,6 +674,18 @@ class MainActivity : Activity() {
         // pages slide/swipe underneath it. Only its indicator pill moves.
         val nav = bottomNav()
         nav.translationX = 0f
+        // Decorative frosted glow behind the floating nav (API 31+
+        // RenderEffect blur on this glow layer only; the nav itself
+        // and all readable content stay unblurred).
+        val navGlow = View(this).apply {
+            background = glassBg(TEAL, 0.28f, 36, lens = false)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(64), Gravity.BOTTOM
+            ).apply { leftMargin = dp(20); rightMargin = dp(20)
+                bottomMargin = dp(10) + navInset }
+        }
+        applyGlowBlur(navGlow)
+        root.addView(navGlow)
         root.addView(nav)
         root.setOnApplyWindowInsetsListener { _, insets ->
             val top: Int; val bottom: Int
@@ -574,7 +703,8 @@ class MainActivity : Activity() {
                 statusInset = top; navInset = bottom
                 col.setPadding(dp(14), dp(12) + statusInset, dp(14), dp(88) + navInset)
                 (nav.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(12) + navInset
-                nav.requestLayout()
+                (navGlow.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(10) + navInset
+                nav.requestLayout(); navGlow.requestLayout()
             }
             insets
         }
@@ -633,28 +763,110 @@ class MainActivity : Activity() {
         addView(btn("Download & install update") { downloadUpdate(updateUrl) })
         addView(btn("Later", false) { updateDismissed = true; render() })
     }
-    /** Optimized popup shown once per new version when the background check finds it. */
+    /**
+     * Update popup: fixed-size frosted glass card (kit UpdateCard
+     * 340dp wide, UpdateCardAlpha) with a swipeable feature list —
+     * release-note bullets paged 3 per page, swipe or tap the dots'
+     * sides to slide between pages. Shown once per new version when
+     * the background check finds it; the inline card stays as backup.
+     */
     private fun showUpdatePopup() {
         if (isFinishing || updateTag.isEmpty()) return
+        val bullets = updateNotes.lineSequence()
+            .map { it.trim().trimStart('#', '-', '*', ' ') }
+            .filter { it.isNotEmpty() }.toList()
+            .ifEmpty { listOf("Bug fixes and improvements") }
+        val pages = bullets.chunked(3)
+        var page = 0
+        val dialog = android.app.Dialog(this)
+        val cardW = minOf(dp(GlassTokens.UPDATE_CARD_WIDTH_DP),
+            resources.displayMetrics.widthPixels - dp(32))
+        val cardH = minOf(dp(GlassTokens.UPDATE_CARD_HEIGHT_DP),
+            (resources.displayMetrics.heightPixels * 0.82f).toInt())
+        val featureTv = tv("", 13.5f, INK).apply {
+            setLineSpacing(0f, 1.3f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val dotsTv = tv("", 13f, TEAL, true).apply { gravity = Gravity.CENTER }
+        fun showPage() {
+            featureTv.text = pages[page].joinToString("\n\n") { "\u2022 $it" }
+            dotsTv.text = pages.indices.joinToString("  ") {
+                if (it == page) "\u25CF" else "\u25CB" }
+            dotsTv.contentDescription =
+                "Feature page ${page + 1} of ${pages.size}. Swipe to see more."
+        }
+        fun slideTo(target: Int) {
+            val t = target.coerceIn(0, pages.lastIndex)
+            if (t == page) return
+            val dir = if (t > page) 1 else -1
+            page = t
+            featureTv.animate().cancel()
+            featureTv.alpha = 1f; featureTv.translationX = 0f
+            if (reducedMotion()) { showPage(); return }
+            featureTv.animate().translationX(-dir * dp(36).toFloat()).alpha(0f)
+                .setDuration(140).withEndAction {
+                    showPage()
+                    featureTv.translationX = dir * dp(36).toFloat()
+                    featureTv.animate().translationX(0f).alpha(1f)
+                        .setDuration(200)
+                        .setInterpolator(DecelerateInterpolator(1.6f)).start()
+                }.start()
+            showPageDotsOnly(dotsTv, pages.size, page)
+        }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(16), dp(20), dp(4))
-            addView(tv("v$VERSION \u2192 v$updateTag", 13f, TEAL, true))
-            addView(tv("What's new:", 12f, MUTED).apply { setPadding(0, dp(6), 0, dp(4)) })
-            addView(ScrollView(this@MainActivity).apply {
+            background = glassBg(
+                if (dark) GlassTokens.SURFACE_DARK else GlassTokens.SURFACE_LIGHT,
+                GlassTokens.UPDATE_CARD_ALPHA, GlassTokens.RADIUS_SHEET)
+            setPadding(dp(20), dp(18), dp(20), dp(16))
+            layoutParams = FrameLayout.LayoutParams(cardW, cardH)
+            addView(tv("Update available", 17f, INK, true))
+            addView(tv("v$VERSION \u2192 v$updateTag", 13f, TEAL, true)
+                .apply { setPadding(0, dp(4), 0, dp(10)) })
+            addView(tv("What's new — swipe for more:", 12f, MUTED)
+                .apply { setPadding(0, 0, 0, dp(8)) })
+            // Swipeable feature area (touch handled here only, so the
+            // buttons below keep their normal clicks).
+            val swipeArea = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = glassBg(TEAL_SOFT, GlassTokens.CHIP_ALPHA, 16)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(170))
-                background = roundBg(TEAL_SOFT, 12)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                addView(tv(updateNotesText(), 13f, INK))
-            })
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                addView(featureTv)
+                addView(dotsTv)
+                var downX = 0f
+                setOnTouchListener { _, e ->
+                    when (e.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> { downX = e.x; true }
+                        MotionEvent.ACTION_UP -> {
+                            val dx = e.x - downX
+                            if (dx < -dp(40)) slideTo(page + 1)
+                            else if (dx > dp(40)) slideTo(page - 1)
+                            true
+                        }
+                        else -> true
+                    }
+                }
+            }
+            addView(swipeArea)
+            addView(btn("Download & install update") {
+                dialog.dismiss(); downloadUpdate(updateUrl) })
+            addView(btn("Later", false) { dialog.dismiss() })
         }
-        AlertDialog.Builder(this)
-            .setTitle("Update available")
-            .setView(body)
-            .setPositiveButton("Download & install") { _, _ -> downloadUpdate(updateUrl) }
-            .setNegativeButton("Later", null)
-            .show()
+        showPage()
+        dialog.setContentView(body)
+        try {
+            dialog.window?.setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            dialog.window?.setLayout(cardW, cardH)
+        } catch (_: Throwable) { /* fixed size is best-effort */ }
+        dialog.show()
+    }
+    private fun showPageDotsOnly(dots: TextView, count: Int, page: Int) {
+        dots.text = (0 until count).joinToString("  ") {
+            if (it == page) "\u25CF" else "\u25CB" }
     }
 
     /**
@@ -780,15 +992,19 @@ class MainActivity : Activity() {
         // the finger during a swipe across the nav, and snaps to the
         // nearest tab on release (switching screens if it changed).
         val nav = FrameLayout(this).apply {
-            background = roundBg(CARD, 32, BORDER)
-            elevation = dp(8).toFloat()
+            // Glass bottom bar. NO elevation: kit white-band rule —
+            // shadow silhouettes show through translucent glass.
+            background = glassBg(if (dark) GlassTokens.SURFACE_DARK
+                else GlassTokens.SURFACE_LIGHT,
+                GlassTokens.FALLBACK_ALPHA, 32)
+            elevation = 0f
             minimumHeight = dp(56)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
             ).apply { leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(12) + navInset }
         }
         val indicator = View(this).apply {
-            background = roundBg(TEAL_SOFT, 24)
+            background = glassBg(TEAL_SOFT, GlassTokens.CHIP_ALPHA, 24)
             layoutParams = FrameLayout.LayoutParams(dp(48), dp(44), Gravity.CENTER_VERTICAL)
         }
         nav.addView(indicator)
@@ -941,6 +1157,8 @@ class MainActivity : Activity() {
         }
         e.putString("savedScanners", arr.toString())
         e.putString("theme", themeMode)
+        e.putBoolean("glassOn", glassOn)
+        e.putFloat("glassIntensity", glassIntensity)
         e.putBoolean("hasChoice", choiceSaved)
         e.putString("source", choice.source).putInt("dpi", choice.dpi)
             .putString("color", choice.colorMode).putString("format", choice.format)
@@ -976,6 +1194,8 @@ class MainActivity : Activity() {
         }
         savedScanners.sortByDescending { it.lastUsed }
         themeMode = pr.getString("theme", "System") ?: "System"
+        glassOn = pr.getBoolean("glassOn", true)
+        glassIntensity = pr.getFloat("glassIntensity", 1f).coerceIn(0.4f, 1.6f)
         choiceSaved = pr.getBoolean("hasChoice", false) || pr.contains("source")
         choice.source = pr.getString("source", "Flatbed") ?: "Flatbed"
         choice.dpi = pr.getInt("dpi", 300); choice.colorMode = pr.getString("color", "RGB24") ?: "RGB24"
@@ -1010,7 +1230,7 @@ class MainActivity : Activity() {
         saveSaved()
     }
     private fun removeSaved(sv: SavedScanner) {
-        AlertDialog.Builder(this)
+        GlassAlertBuilder()
             .setTitle("Remove saved scanner?")
             .setMessage("${sv.ep.name}\n${sv.ep.scheme}://${sv.ep.host}:${sv.ep.port}${sv.ep.path}\n\n" +
                 "It will be removed from this phone. You can add it again with Search Wi-Fi or Manual connection.")
@@ -1469,7 +1689,7 @@ class MainActivity : Activity() {
                         // Trusting it is the user's explicit choice, never
                         // automatic: ask once, remember only if he accepts.
                         render()
-                        AlertDialog.Builder(this)
+                        GlassAlertBuilder()
                             .setTitle("Trust this scanner's certificate?")
                             .setMessage("${ep.name} at ${ep.host}:${ep.port} uses a " +
                                 "self-signed certificate, common for home/office " +
@@ -1530,7 +1750,7 @@ class MainActivity : Activity() {
             screen = Screen.SETTINGS; render(); return
         }
         if (choice.dpi >= 600) {
-            AlertDialog.Builder(this).setTitle("Very high DPI (${choice.dpi})")
+            GlassAlertBuilder().setTitle("Very high DPI (${choice.dpi})")
                 .setMessage("Files will be huge and scanning slow. 300 DPI is enough for documents and PDF.")
                 .setPositiveButton("Scan anyway") { _, _ -> doScan(ep) }
                 .setNegativeButton("Use 300 DPI") { _, _ ->
@@ -1565,7 +1785,7 @@ class MainActivity : Activity() {
         busy = false; scanning = false; lastScanFailed = true
         val flatbedAvailable = caps == null || caps!!.sources().contains("Flatbed")
         adfDialogShowing = true
-        val b = AlertDialog.Builder(this)
+        val b = GlassAlertBuilder()
             .setTitle("ADF feeder is empty")
             .setMessage("Your last scan used the ADF feeder (${choiceSummary()}). " +
                 "There is no paper in the feeder now.\n\n" +
@@ -1908,7 +2128,7 @@ class MainActivity : Activity() {
                     if (selected < pages.lastIndex) { pages.removeAt(selected); pages.add(selected + 1, page); selected++; saveRender() }
                 },
                 smallBtn("Delete", destructive = true) {
-                    AlertDialog.Builder(this@MainActivity)
+                    GlassAlertBuilder()
                         .setTitle("Delete page ${selected + 1}?")
                         .setMessage("The scanned page file will be removed.")
                         .setPositiveButton("Delete") { _, _ ->
@@ -1957,7 +2177,7 @@ class MainActivity : Activity() {
             addView(btn("Save JPEG pages to Downloads", false) { exportImages(png = false) })
             addView(btn("Save PNG pages to Downloads", false) { exportImages(png = true) })
             addView(btn("Clear document", false) {
-                AlertDialog.Builder(this@MainActivity)
+                GlassAlertBuilder()
                     .setTitle("Clear all pages?")
                     .setMessage("Exported files and history stay. Scanned pages in this document are removed.")
                     .setPositiveButton("Clear") { _, _ ->
@@ -2013,7 +2233,12 @@ class MainActivity : Activity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            setBackgroundColor(Color.argb(170, 0, 0, 0))
+            // Glass panel over the preview chrome only; the page
+            // image itself is never tinted or blurred.
+            background = GlassDrawable(GlassTokens.SURFACE_DARK,
+                GlassTokens.PANEL_ALPHA, dp(GlassTokens.RADIUS_LG).toFloat(),
+                true, resources.displayMetrics.density,
+                null, glassOn, glassIntensity)
         }
         bar.addView(TextView(this).apply {
             text = "Page ${selected + 1} of ${pages.size} \u00b7 pinch to zoom \u00b7 drag handles to crop"
@@ -2055,6 +2280,10 @@ class MainActivity : Activity() {
         head.addView(valTv); wrap.addView(head)
         wrap.addView(SeekBar(this).apply {
             this.max = max; progress = value.coerceIn(0, max)
+            progressTintList = ColorStateList.valueOf(TEAL)
+            thumbTintList = ColorStateList.valueOf(TEAL)
+            progressBackgroundTintList = ColorStateList.valueOf(
+                GlassTokens.withAlpha(TEAL, 0.22f))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (fromUser) { onSet(p); valTv.text = format(p) }
@@ -2158,6 +2387,20 @@ class MainActivity : Activity() {
                 })
             }
             addView(row)
+            addView(toggleRow("Liquid Glass",
+                "Translucent glass bars, cards and dialogs. Off = plain surfaces.",
+                glassOn) { glassOn = it; saveSaved(); render() })
+            if (glassOn) {
+                addView(tv("Glass intensity", 12f, MUTED, true)
+                    .apply { setPadding(0, dp(6), 0, 0) })
+                val labels = listOf("Low" to 0.6f, "Normal" to 1f, "High" to 1.4f)
+                addView(chipRow(labels.map { it.first },
+                    labels.minByOrNull { kotlin.math.abs(it.second - glassIntensity) }!!.first
+                ) { picked ->
+                    glassIntensity = labels.first { it.first == picked }.second
+                    saveSaved(); render()
+                })
+            }
         })
         setupCards(col)
         col.addView(card().apply {

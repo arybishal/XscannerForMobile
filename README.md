@@ -23,3 +23,25 @@ Package: `com.bishalaryal.xscanner` · minSdk 28 · targetSdk 35
 
 Build: `python3 build.py` (manual aapt2/kotlinc/d8 pipeline; signing key in
 `keys/`, never commit it).
+
+## v0.2.4 — Liquid Glass style (bato 1, Android Views)
+- iPhone Liquid Glass System applied app-wide in native Views (no Compose
+  rewrite): translucent tint, 1dp rim border, top highlight and a lens
+  curve/refraction illusion (curved specular arc, rim gradient, inner
+  glow) on the top bar, bottom nav, cards, chips, buttons, inputs,
+  dialogs, dropdown/collapsible headers, editor panels, toast pill and
+  the update card. Tokens mapped from LiquidGlassKit (LIQUID-GLASS.md);
+  one token source in `GlassStyle.kt`.
+- Settings: Liquid Glass on/off + intensity (Low/Normal/High). Glass off
+  = plain near-opaque surfaces. Light/Dark/System themes all supported.
+- API 31+ RenderEffect blur is used only on the decorative glow behind
+  the bottom nav, never on readable content; below API 31 the plain
+  translucent fallback is used. True backdrop refraction/blur of
+  scrolling content is Compose/Backdrop-only and is not replicated in
+  Views — the lens look here is drawn, not recorded.
+- Editor preview image is never tinted or blurred; only its frame and
+  tool panels are glass. Scan/editor logic and flow are unchanged.
+- Update popup is now a fixed-size frosted glass card with a swipeable
+  feature list (3 bullets per page, dots); background check on open,
+  Settings check, in-app download + verified install unchanged.
+- No elevation shadow under translucent glass (kit white-band rule).
