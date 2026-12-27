@@ -15,17 +15,19 @@ import android.graphics.drawable.Drawable
 import kotlin.math.min
 
 /**
- * iPhone Liquid Glass System — Android Views expression (bato 1).
+ * Liquid Glass v3 — Android Views expression (bato 1, glass-style).
  *
- * Token values are mapped 1:1 from Bishal's LiquidGlassKit
- * (LIQUID-GLASS.md + resources/DesignTokens.kt, extracted from
- * Luma Gallery v0.2.1). The kit itself is Compose + Kyant Backdrop
+ * Token values are the exact LiquidGlassKit v3.0.0 numbers (FileSpace
+ * v0.3.0 shipped Glass.kt; kit LIQUID-GLASS.md R0 Views equivalent:
+ * same numeric values, labelled glass-style, never true refraction).
+ * The kit itself is Compose + recorded-backdrop blur/lens
  * (real backdrop blur + lens refraction) and does not drop into this
  * Views app, so the same material is re-expressed natively here:
  *
- *  - translucent tint at the kit alphas (card/chip/panel/dialog/bar)
- *  - 1dp glass border, white at BorderAlphaLight/Dark
- *  - top-edge highlight at HighlightAlpha
+ *  - translucent tint at the v3 alphas (surface/card/chip/panel/dialog)
+ *  - 1dp border (dark white 0.22, light black 0.10) + specular rim
+ *    white 0.45 at 1.5dp, always drawn
+ *  - top-edge highlight at HighlightAlpha 0.35
  *  - lens curve/refraction illusion: a curved specular arc hugging
  *    the top edge, a rim gradient (bright top-left, softer at the
  *    bottom), layered inner-glow strokes and a soft lower inner
@@ -42,28 +44,45 @@ import kotlin.math.min
  * translucent glass surface — depth comes from border + alpha.
  */
 object GlassTokens {
-    // Kit DesignTokens.Glass alphas — do not invent new values.
-    const val SURFACE_ALPHA = 0.42f       // over real blur (Compose only)
-    const val FALLBACK_ALPHA = 0.90f      // bars / plain translucent
-    const val CARD_ALPHA = 0.82f          // in-content cards
-    const val PANEL_ALPHA = 0.86f         // editor panels / toast pill
-    const val CHIP_ALPHA = 0.74f          // chips, collapsible headers, inputs
-    const val DIALOG_ALPHA = 0.95f        // dialogs (separate windows)
-    const val UPDATE_CARD_ALPHA = 0.96f   // frosted update card
+    // LiquidGlassKit v3.0.0 exact alphas — do not invent new values.
+    const val SURFACE_ALPHA = 0.62f       // bars/top boxes over content
+    const val FALLBACK_ALPHA = 0.94f      // plain translucent fallback
+    const val CARD_ALPHA = 0.96f          // in-content cards/top boxes
+    const val PANEL_ALPHA = 0.92f         // panels / toast / nav indicator
+    const val CHIP_ALPHA = 0.94f          // chips, headers, inputs
+    const val DIALOG_ALPHA = 0.97f        // dialogs/sheets/menus
+    const val UPDATE_CARD_ALPHA = 0.97f   // frosted update card (dialog)
     const val HIGHLIGHT_ALPHA = 0.35f     // top edge highlight
-    const val BORDER_ALPHA_LIGHT = 0.55f
-    const val BORDER_ALPHA_DARK = 0.22f
-    const val SELECTED_ALPHA = 0.88f      // kit FilterChip selected accent
+    const val BORDER_ALPHA_LIGHT = 0.55f  // token; light border drawn black 0.10
+    const val BORDER_DRAWN_LIGHT = 0.10f  // black hairline on light
+    const val BORDER_ALPHA_DARK = 0.22f   // white on dark
+    const val SPECULAR_ALPHA = 0.45f      // specular rim, always drawn
+    const val SPECULAR_STROKE_DP = 1.5f
+    const val SELECTED_ALPHA = 0.96f      // selected chip/button glass
+    const val UNSELECTED_ALPHA = 0.88f    // nav item unselected
+    const val GLASS_OFF_ALPHA = 0.97f     // kill-switch near-opaque
+    const val MIN_INTENSITY = 0.4f
+    const val MAX_INTENSITY = 1.6f
 
-    // Kit blur / lens geometry (dp), scaled by user intensity.
+    // v3 blur / lens geometry (dp), scaled by user intensity.
     const val BLUR_RADIUS_DP = 10f
-    const val LENS_HEIGHT_DP = 20f        // refractionHeight
-    const val LENS_AMOUNT_DP = 28f        // refractionAmount
+    const val LENS_HEIGHT_DP = 24f
+    const val LENS_AMOUNT_DP = 36f
     const val BUTTON_BLUR_RADIUS_DP = 4f
-    const val BUTTON_LENS_HEIGHT_DP = 12f
-    const val BUTTON_LENS_AMOUNT_DP = 24f
+    const val BUTTON_LENS_HEIGHT_DP = 16f
+    const val BUTTON_LENS_AMOUNT_DP = 30f
     const val MIN_BLUR_API = 31           // RenderEffect
     const val MIN_LENS_API = 33           // RuntimeShader (Compose kit)
+
+    // v3 toggle / slider values (Views GlassSwitch/SeekBar styling).
+    val TOGGLE_ON: Int = Color.parseColor("#30C453")
+    val SLIDER_FILL: Int = Color.parseColor("#0A84FF")
+    const val TOGGLE_ON_ALPHA = 0.62f
+    const val TOGGLE_OFF_ALPHA = 0.34f
+    const val TOGGLE_THUMB_ALPHA = 0.94f
+
+    fun clampIntensity(v: Float): Float =
+        if (v.isNaN()) 1f else v.coerceIn(MIN_INTENSITY, MAX_INTENSITY)
 
     // Kit glass surface colors.
     val SURFACE_LIGHT: Int = Color.parseColor("#FAFAFA")
@@ -74,7 +93,9 @@ object GlassTokens {
     const val RADIUS_SM = 14
     const val RADIUS_MD = 20
     const val RADIUS_LG = 26
-    const val RADIUS_CARD = 22
+    const val RADIUS_CARD = 20            // v3 GlassCard
+    const val RADIUS_PANEL = 24           // v3 GlassPanel
+    const val RADIUS_TOPBOX = 18          // v3 category/top boxes
     const val RADIUS_SHEET = 28
 
     // Kit fixed update-card size (dp); height capped to the screen.
@@ -122,10 +143,10 @@ class GlassDrawable(
 
     private val fillColor = GlassTokens.withAlpha(fillRgb, fillAlpha)
     private val borderBase = borderRgb
-    private val highlightK = (GlassTokens.HIGHLIGHT_ALPHA * intensity)
-        .coerceIn(0f, 0.85f)
+    private val highlightK = (GlassTokens.HIGHLIGHT_ALPHA *
+        GlassTokens.clampIntensity(intensity)).coerceIn(0f, 0.85f)
     private val borderAlpha = if (dark) GlassTokens.BORDER_ALPHA_DARK
-        else GlassTokens.BORDER_ALPHA_LIGHT
+        else GlassTokens.BORDER_DRAWN_LIGHT
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL; color = fillColor
@@ -138,7 +159,7 @@ class GlassDrawable(
     }
     private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
-        strokeWidth = maxOf(1.2f, 1.4f * density)
+        strokeWidth = GlassTokens.SPECULAR_STROKE_DP * density
     }
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = maxOf(1f, density)
@@ -189,13 +210,18 @@ class GlassDrawable(
                 GlassTokens.blend(Color.WHITE, borderBase, 0.45f), 0.95f)
             rimMid = GlassTokens.withAlpha(borderBase, 0.85f)
             rimBot = GlassTokens.withAlpha(borderBase, 0.45f)
-        } else {
+        } else if (dark) {
             rimTop = Color.argb(
-                ((borderAlpha + 0.35f).coerceAtMost(1f) * 255).toInt(),
+                ((borderAlpha + 0.23f).coerceAtMost(1f) * 255).toInt(),
                 255, 255, 255)
             rimMid = Color.argb((borderAlpha * 255).toInt(), 255, 255, 255)
             rimBot = Color.argb(
-                (borderAlpha * 0.45f * 255).toInt(), 255, 255, 255)
+                (borderAlpha * 0.5f * 255).toInt(), 255, 255, 255)
+        } else {
+            // v3 light border: black 0.10 hairline (white was invisible).
+            rimTop = Color.argb((borderAlpha * 255).toInt(), 0, 0, 0)
+            rimMid = Color.argb((borderAlpha * 255).toInt(), 0, 0, 0)
+            rimBot = Color.argb((borderAlpha * 0.7f * 255).toInt(), 0, 0, 0)
         }
         rimPaint.shader = LinearGradient(
             rect.left, rect.top, rect.right, rect.bottom,
@@ -203,12 +229,14 @@ class GlassDrawable(
             floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
         // Curved specular arc hugging the top edge, brightest at the
         // top-left curve and fading along the top — the lens highlight.
+        // Specular rim: v3 white 0.45, brightest top-left, fading right.
         arcPaint.shader = LinearGradient(
             rect.left, rect.top, rect.right, rect.top,
             intArrayOf(
-                Color.argb(((highlightK + 0.30f).coerceAtMost(0.95f) * 255).toInt(),
+                Color.argb((GlassTokens.SPECULAR_ALPHA * 255).toInt(),
                     255, 255, 255),
-                Color.argb((highlightK * 255).toInt(), 255, 255, 255),
+                Color.argb(((GlassTokens.SPECULAR_ALPHA * 0.7f) * 255).toInt(),
+                    255, 255, 255),
                 Color.argb(0, 255, 255, 255)),
             floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
         // Arc path: follows the rounded top corners, inset like a

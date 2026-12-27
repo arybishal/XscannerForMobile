@@ -44,7 +44,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.2.4"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.2.5"; const val REQ_IMPORT = 41 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -58,15 +58,18 @@ class MainActivity : Activity() {
             android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
     }
-    private val BG get() = Color.parseColor(if (dark) "#101418" else "#F6F7FB")
-    private val CARD get() = Color.parseColor(if (dark) "#1B2129" else "#FFFFFF")
-    private val BORDER get() = Color.parseColor(if (dark) "#2E3742" else "#E6E9F2")
-    private val INK get() = Color.parseColor(if (dark) "#EEF2F6" else "#1C2430")
-    private val MUTED get() = Color.parseColor(if (dark) "#A7B3C0" else "#667085")
-    private val TEAL get() = Color.parseColor(if (dark) "#2AA7B4" else "#0E7C86")
-    private val TEAL_SOFT get() = Color.parseColor(if (dark) "#173A3F" else "#E0F2F3")
-    private val AMBER get() = Color.parseColor(if (dark) "#E3B341" else "#B7791F")
-    private val RED get() = Color.parseColor(if (dark) "#FF8A80" else "#B42318")
+    // Redesign v0.2.5 design system: calm neutral ground, deep-teal
+    // primary, Liquid Glass v3 surfaces (GlassStyle.kt) on top.
+    private val BG get() = Color.parseColor(if (dark) "#0B0F14" else "#F2F4F7")
+    private val CARD get() = Color.parseColor(if (dark) "#1A212B" else "#FFFFFF")
+    private val BORDER get() = Color.parseColor(if (dark) "#2A333F" else "#E4E7EC")
+    private val INK get() = Color.parseColor(if (dark) "#F2F4F7" else "#101828")
+    private val MUTED get() = Color.parseColor(if (dark) "#98A2B3" else "#667085")
+    private val TEAL get() = Color.parseColor(if (dark) "#2AA7B4" else "#0B7285")
+    private val TEAL_SOFT get() = Color.parseColor(if (dark) "#14333A" else "#E6F4F6")
+    private val AMBER get() = Color.parseColor(if (dark) "#FDBA74" else "#B54708")
+    private val RED get() = Color.parseColor(if (dark) "#F97066" else "#B42318")
+    private val GREEN get() = Color.parseColor(if (dark) "#4ADE80" else "#12805C")
 
     private enum class Screen { HOME, SCANNER, EDIT, HISTORY, SETTINGS }
     private var screen = Screen.HOME
@@ -155,12 +158,16 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
-        pages = Store.loadSession(this)
-        loadSaved()
+        // Launch audit: corrupt session/prefs must never stop the app
+        // opening — fall back to empty/defaults and still render Home.
+        pages = try { Store.loadSession(this) } catch (_: Throwable) { mutableListOf() }
+        try { loadSaved() } catch (_: Throwable) { /* defaults stand */ }
         render()
-        endpoint?.let { connect(it, silent = true) }  // remember last printer
-        checkSavedScanners()
+        try { endpoint?.let { connect(it, silent = true) } } catch (_: Throwable) {}
+        try { checkSavedScanners() } catch (_: Throwable) {}
         savedHandler.postDelayed(savedCheckRunnable, 45_000L)
+        // Background update check: io-thread, all failures swallowed
+        // unless manual — opening never errors or blocks on it.
         if (!updateChecked) { updateChecked = true; checkUpdate(manual = false) }
     }
     override fun onResume() {
@@ -252,18 +259,9 @@ class MainActivity : Activity() {
      */
     private fun glassBg(color: Int, alpha: Float, radius: Int,
                         stroke: Int? = null, lens: Boolean = true) =
-        GlassDrawable(color, if (glassOn) alpha else 0.97f,
+        GlassDrawable(color, if (glassOn) alpha else GlassTokens.GLASS_OFF_ALPHA,
             dp(radius).toFloat(), dark, resources.displayMetrics.density,
-            stroke, lens && glassOn, glassIntensity)
-    private fun roundBg(color: Int, radius: Int, stroke: Int? = null): GlassDrawable {
-        val alpha = when (color) {
-            CARD -> GlassTokens.CARD_ALPHA
-            TEAL -> GlassTokens.SELECTED_ALPHA
-            TEAL_SOFT -> GlassTokens.PANEL_ALPHA
-            else -> GlassTokens.PANEL_ALPHA
-        }
-        return glassBg(color, alpha, radius, stroke)
-    }
+            stroke, lens && glassOn, GlassTokens.clampIntensity(glassIntensity))
     /** API 31+ blur for decorative glow layers only — never on content
      *  the user must read, never per-item in scrolling lists. Guarded
      *  with try/catch: any failure leaves the plain translucent glow. */
@@ -275,58 +273,125 @@ class MainActivity : Activity() {
             v.setRenderEffect(RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP))
         } catch (_: Throwable) { /* fallback: unblurred translucent glow */ }
     }
+    // Type scale (redesign): 11 label / 12.5 caption / 14 body /
+    // 15.5 card title / 18 screen title / 22 hero. Medium weight for
+    // emphasis only — never heavy bold.
     private fun tv(text: String, size: Float = 14f, color: Int = INK, bold: Boolean = false): TextView =
         TextView(this).apply {
-            this.text = text; textSize = (size - 1.5f).coerceAtLeast(10.5f); setTextColor(color)
+            this.text = text; textSize = size; setTextColor(color)
             typeface = if (bold) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.create("sans-serif", Typeface.NORMAL)
             if (bold) paint.isFakeBoldText = false
-            setLineSpacing(0f, 1.15f)
+            setLineSpacing(0f, 1.25f)
         }
+    /** Small uppercase section eyebrow above a card/group. */
+    private fun eyebrow(text: String): TextView = tv(text.uppercase(), 11f, MUTED, true).apply {
+        letterSpacing = 0.12f
+        setPadding(dp(4), dp(6), dp(4), dp(8))
+    }
+    private fun cardTitle(text: String): TextView = tv(text, 15.5f, INK, true)
+    private fun bodyText(text: String): TextView = tv(text, 13.5f, MUTED)
+    /** Rounded icon tile used by masthead, rows and empty states. */
+    private fun iconTile(icon: Int, tint: Int, bg: Int, sizeDp: Int = 44): FrameLayout =
+        FrameLayout(this).apply {
+            background = glassBg(bg, GlassTokens.CHIP_ALPHA, 14)
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(icon); setColorFilter(tint)
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            })
+        }
+    private fun statusDot(color: Int): View = View(this).apply {
+        background = glassBg(color, 1f, 999, lens = false)
+        layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
+            rightMargin = dp(8); gravity = Gravity.CENTER_VERTICAL }
+    }
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(GlassTokens.withAlpha(BORDER, 0.7f))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(1) / 2)).apply {
+            topMargin = dp(4); bottomMargin = dp(4) }
+    }
+    /** Segmented pill control (theme / intensity): glass track,
+     *  raised selected segment. */
+    private fun segmented(options: List<String>, selected: String,
+                          onPick: (String) -> Unit): View {
+        val track = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = glassBg(TEAL_SOFT, GlassTokens.PANEL_ALPHA, 999)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        options.forEach { opt ->
+            val sel = opt == selected
+            track.addView(TextView(this).apply {
+                text = opt; textSize = 13.5f; gravity = Gravity.CENTER
+                setTextColor(if (sel) Color.WHITE else INK)
+                if (sel) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                background = if (sel) glassBg(TEAL, GlassTokens.SELECTED_ALPHA, 999)
+                    else glassBg(Color.TRANSPARENT, 0f, 999, lens = false)
+                minHeight = dp(44); setPadding(dp(8), dp(10), dp(8), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { pressAnim(this); onPick(opt) }
+            })
+        }
+        return track
+    }
     private fun card(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = roundBg(CARD, 16, BORDER)
-        setPadding(dp(13), dp(12), dp(13), dp(12))
+        // v3 GlassCard: 20dp radius, CardAlpha tint, v3 hairline border.
+        background = glassBg(CARD, GlassTokens.CARD_ALPHA, GlassTokens.RADIUS_CARD)
+        setPadding(dp(18), dp(16), dp(18), dp(16))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(12) }
+        ).apply { bottomMargin = dp(14) }
     }
     private fun btn(text: String, primary: Boolean = true, onClick: () -> Unit): Button =
         Button(this).apply {
-            this.text = text; textSize = 13.5f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); isAllCaps = false
+            this.text = text; textSize = 15f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL); isAllCaps = false
             setTextColor(if (primary) Color.WHITE else TEAL)
-            background = roundBg(if (primary) TEAL else TEAL_SOFT, 22)
-            minHeight = dp(44); stateListAnimator = null
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = if (primary) glassBg(TEAL, GlassTokens.SELECTED_ALPHA, 999)
+                else glassBg(TEAL_SOFT, GlassTokens.PANEL_ALPHA, 999)
+            minHeight = dp(52); stateListAnimator = null
+            setPadding(dp(20), dp(12), dp(20), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            ).apply { topMargin = dp(10) }
             setOnClickListener { pressAnim(this); onClick() }
         }
     private fun bigBtn(text: String, onClick: () -> Unit): Button =
         btn(text, true, onClick).apply {
-            textSize = 17f; minHeight = dp(58)
-            setPadding(dp(10), dp(12), dp(10), dp(12))
+            textSize = 16.5f; minHeight = dp(60)
+            setPadding(dp(20), dp(14), dp(20), dp(14))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) }
+            ).apply { topMargin = dp(14) }
         }
     /** Compact equal-width action button for editor action rows. */
     private fun smallBtn(label: String, destructive: Boolean = false,
                          action: () -> Unit) = Button(this).apply {
-        text = label; textSize = 12f; isAllCaps = false
+        text = label; textSize = 13f; isAllCaps = false
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setTextColor(if (destructive) RED else TEAL)
-        background = roundBg(if (destructive)
-            Color.parseColor(if (dark) "#3A1D1A" else "#FEF3F2") else TEAL_SOFT, 18)
-        minHeight = dp(44); stateListAnimator = null
-        setPadding(dp(6), dp(8), dp(6), dp(8))
+        background = glassBg(if (destructive)
+            Color.parseColor(if (dark) "#3A1D1A" else "#FEF3F2") else TEAL_SOFT,
+            GlassTokens.PANEL_ALPHA, 999)
+        minHeight = dp(48); stateListAnimator = null
+        setPadding(dp(8), dp(10), dp(8), dp(10))
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            .apply { rightMargin = dp(6); topMargin = dp(8) }
+            .apply { rightMargin = dp(8); topMargin = dp(10) }
         setOnClickListener { pressAnim(this); action() }
     }
     private fun actionRow(vararg buttons: Button): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            buttons.forEach { addView(it) }
+            buttons.forEachIndexed { i, b ->
+                if (i == buttons.lastIndex)
+                    (b.layoutParams as LinearLayout.LayoutParams).rightMargin = 0
+                addView(b)
+            }
         }
     private fun pressAnim(v: View) {
         v.animate().scaleX(0.98f).scaleY(0.98f).setDuration(90).withEndAction {
@@ -379,7 +444,7 @@ class MainActivity : Activity() {
         // Measure the body's natural height at the card's inner width.
         val cardW = (body.parent as? View)?.let { it.width - it.paddingLeft - it.paddingRight }
             ?.takeIf { it > 0 }
-            ?: (resources.displayMetrics.widthPixels - dp(14 + 13) * 2)
+            ?: (resources.displayMetrics.widthPixels - dp(20 + 18) * 2)
         body.measure(View.MeasureSpec.makeMeasureSpec(cardW, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
         val fullH = body.measuredHeight.coerceAtLeast(1)
@@ -422,7 +487,7 @@ class MainActivity : Activity() {
     private fun chipRow(options: List<String>, selectedValue: String, onPick: (String) -> Unit): View {
         // Chips wrap onto the next line instead of scrolling sideways, so no
         // option (e.g. "Max area") is ever half-clipped at the card edge.
-        val avail = resources.displayMetrics.widthPixels - dp(64)  // page + card padding
+        val avail = resources.displayMetrics.widthPixels - dp(76)  // page + card padding
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(4), 0, dp(4))
@@ -435,11 +500,12 @@ class MainActivity : Activity() {
         options.forEach { opt ->
             val sel = opt == selectedValue
             val chip = TextView(this).apply {
-                text = opt; textSize = 12f; gravity = Gravity.CENTER
+                text = opt; textSize = 13.5f; gravity = Gravity.CENTER
                 setTextColor(if (sel) Color.WHITE else INK)
                 if (sel) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                background = roundBg(if (sel) TEAL else CARD, 18, if (sel) null else BORDER)
-                setPadding(dp(11), dp(6), dp(11), dp(6)); minHeight = dp(34)
+                background = if (sel) glassBg(TEAL, GlassTokens.SELECTED_ALPHA, 999)
+                    else glassBg(CARD, GlassTokens.CHIP_ALPHA, 999)
+                setPadding(dp(16), dp(10), dp(16), dp(10)); minHeight = dp(44)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = dp(8); bottomMargin = dp(8) }
@@ -459,15 +525,16 @@ class MainActivity : Activity() {
     private fun field(label: String, value: String, hint: String, numeric: Boolean = false,
                       onChange: (String) -> Unit): View {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        wrap.addView(tv(label, 12f, MUTED, true))
+        wrap.addView(tv(label, 12.5f, MUTED, true))
         val et = EditText(this).apply {
-            setText(value); this.hint = hint; textSize = 13.5f; setTextColor(INK)
-            background = glassBg(CARD, GlassTokens.CHIP_ALPHA, 12, BORDER)
-            setPadding(dp(10), dp(8), dp(10), dp(8)); minHeight = dp(44)
+            setText(value); this.hint = hint; textSize = 15f; setTextColor(INK)
+            setHintTextColor(GlassTokens.withAlpha(MUTED, 0.7f))
+            background = glassBg(CARD, GlassTokens.CHIP_ALPHA, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12)); minHeight = dp(52)
             if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(4); bottomMargin = dp(10) }
+            ).apply { topMargin = dp(6); bottomMargin = dp(14) }
             addTextChangedListener(object : TextWatcher {
                 override fun afterTextChanged(s: Editable?) { onChange(s?.toString() ?: "") }
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -476,63 +543,141 @@ class MainActivity : Activity() {
         }
         wrap.addView(et); return wrap
     }
+    /** Liquid Glass v3 toggle (Views): track 51x31 pill, on
+     *  #30C453@0.62, off neutral@0.34, thumb 27 white@0.94 with
+     *  white 0.7 border, travel 0->20dp, tap + drag. No stock Switch. */
+    private inner class GlassSwitchView(
+        private var checked: Boolean,
+        private val onChange: (Boolean) -> Unit) : View(this@MainActivity) {
+        private var travel = if (checked) 1f else 0f
+        private var animator: ValueAnimator? = null
+        private var downX = 0f; private var dragging = false
+        private val trackPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE; strokeWidth = dp(1).toFloat() }
+        private val thumbPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = GlassTokens.withAlpha(Color.WHITE,
+                if (glassOn) GlassTokens.TOGGLE_THUMB_ALPHA else 1f) }
+        init {
+            isClickable = true; isFocusable = true
+            contentDescription = if (checked) "On" else "Off"
+            layoutParams = LinearLayout.LayoutParams(dp(51), dp(48))
+        }
+        override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(dp(51), dp(48))
+        private fun animateTo(target: Float) {
+            animator?.cancel()
+            if (reducedMotion()) { travel = target; invalidate(); return }
+            animator = ValueAnimator.ofFloat(travel, target).apply {
+                duration = 260
+                interpolator = android.view.animation.OvershootInterpolator(1.1f)
+                addUpdateListener { travel = it.animatedValue as Float; invalidate() }
+                start()
+            }
+        }
+        private fun setChecked(v: Boolean, notify: Boolean) {
+            val changed = v != checked; checked = v
+            contentDescription = if (checked) "On" else "Off"
+            animateTo(if (checked) 1f else 0f)
+            if (notify && changed) onChange(v)
+        }
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = e.x; dragging = false; return true }
+                MotionEvent.ACTION_MOVE -> {
+                    if (kotlin.math.abs(e.x - downX) > dp(6)) dragging = true
+                    if (dragging) {
+                        travel = (e.x / width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        invalidate()
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) setChecked(e.x > width / 2f, true)
+                    else setChecked(!checked, true)
+                    dragging = false; performClick(); return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    animateTo(if (checked) 1f else 0f); dragging = false; return true }
+            }
+            return super.onTouchEvent(e)
+        }
+        override fun performClick(): Boolean { super.performClick(); return true }
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val trackH = dp(31).toFloat(); val top = (height - trackH) / 2f
+            val rect = android.graphics.RectF(0f, top, width.toFloat(), top + trackH)
+            val r = trackH / 2f
+            trackPaint.color = if (checked)
+                GlassTokens.withAlpha(GlassTokens.TOGGLE_ON,
+                    if (glassOn) GlassTokens.TOGGLE_ON_ALPHA else 1f)
+                else GlassTokens.withAlpha(MUTED,
+                    if (glassOn) GlassTokens.TOGGLE_OFF_ALPHA else 0.45f)
+            canvas.drawRoundRect(rect, r, r, trackPaint)
+            borderPaint.color = GlassTokens.withAlpha(Color.WHITE, 0.45f)
+            canvas.drawRoundRect(rect, r, r, borderPaint)
+            val thumbR = dp(27) / 2f
+            val cx = dp(2) + thumbR + travel.coerceIn(0f, 1f) * dp(20)
+            val cy = height / 2f
+            thumbPaint.setShadowLayer(dp(2).toFloat(), 0f, dp(1).toFloat(),
+                Color.argb(50, 0, 0, 0))
+            canvas.drawCircle(cx, cy, thumbR, thumbPaint)
+            borderPaint.color = GlassTokens.withAlpha(Color.WHITE, 0.7f)
+            canvas.drawCircle(cx, cy, thumbR, borderPaint)
+        }
+    }
     private fun toggleRow(label: String, sub: String, value: Boolean, onChange: (Boolean) -> Unit): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(0, dp(8), 0, dp(8)); minimumHeight = dp(56)
         }
         val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.VERTICAL; setPadding(0, 0, dp(12), 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        texts.addView(tv(label, 14f, INK, true))
-        if (sub.isNotEmpty()) texts.addView(tv(sub, 12f, MUTED))
-        val sw = Switch(this).apply {
-            isChecked = value
-            thumbTintList = ColorStateList.valueOf(TEAL)
-            trackTintList = ColorStateList.valueOf(
-                GlassTokens.withAlpha(TEAL, if (value) 0.45f else 0.22f))
-            setOnCheckedChangeListener { _, v -> onChange(v) }
-        }
-        row.addView(texts); row.addView(sw); return row
+        texts.addView(tv(label, 14.5f, INK))
+        if (sub.isNotEmpty()) texts.addView(tv(sub, 12.5f, MUTED)
+            .apply { setPadding(0, dp(2), 0, 0) })
+        row.addView(texts); row.addView(GlassSwitchView(value, onChange)); return row
     }
     private fun header(): View {
+        // Masthead: plain on the ground (no boxed bar) — logo tile,
+        // wordmark, version pill. The glass nav pill is the hero.
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            // Glass top bar (kit FallbackAlpha + lens rim/highlight).
-            background = glassBg(if (dark) GlassTokens.SURFACE_DARK
-                else GlassTokens.SURFACE_LIGHT,
-                GlassTokens.FALLBACK_ALPHA, GlassTokens.RADIUS_LG)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(2), dp(4), dp(2), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(16) }
         }
-        val tile = TextView(this).apply {
-            text = "X"; textSize = 16f; gravity = Gravity.CENTER
-            setTextColor(Color.WHITE); typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            background = roundBg(TEAL, 12)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+        val tile = FrameLayout(this).apply {
+            background = glassBg(TEAL, GlassTokens.SELECTED_ALPHA, 13)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_scanner); setColorFilter(Color.WHITE)
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            })
         }
         val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(10), 0, 0, 0)
+            orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        texts.addView(tv("Xscanner", 18f, INK, true))
-        texts.addView(tv("Network scanner for mobile", 12f, MUTED))
+        texts.addView(tv("Xscanner", 21f, INK, true))
+        texts.addView(tv("Network scanner", 12.5f, MUTED))
         val pill = TextView(this).apply {
-            text = "v$VERSION"; textSize = 11f; setTextColor(TEAL); gravity = Gravity.CENTER
-            background = roundBg(TEAL_SOFT, 12); setPadding(dp(8), dp(3), dp(8), dp(3))
+            text = "v$VERSION"; textSize = 11.5f; setTextColor(TEAL); gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            background = glassBg(TEAL_SOFT, GlassTokens.CHIP_ALPHA, 999)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
         }
         row.addView(tile); row.addView(texts); row.addView(pill); return row
     }
     private fun bannerView(): View? {
         val b = banner ?: return null
         return TextView(this).apply {
-            text = b; textSize = 12f
+            text = b; textSize = 13.5f
             setTextColor(if (bannerError) RED else TEAL)
-            background = roundBg(if (bannerError) Color.parseColor(if (dark) "#3A1D1A" else "#FEF3F2") else TEAL_SOFT, 14)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = glassBg(if (bannerError) Color.parseColor(if (dark) "#3A1D1A" else "#FEF3F2") else TEAL_SOFT,
+                GlassTokens.PANEL_ALPHA, 16)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
@@ -554,8 +699,8 @@ class MainActivity : Activity() {
                 setTextColor(INK); gravity = Gravity.CENTER
                 background = glassBg(if (dark) GlassTokens.SURFACE_DARK
                     else GlassTokens.SURFACE_LIGHT,
-                    GlassTokens.PANEL_ALPHA, 24)
-                setPadding(dp(16), dp(10), dp(16), dp(10))
+                    GlassTokens.PANEL_ALPHA, 999)
+                setPadding(dp(18), dp(12), dp(18), dp(12))
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -615,7 +760,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             // top clears the status bar, bottom (96dp + nav inset) clears the
             // floating bottom nav so the Scan button is never under it
-            setPadding(dp(14), dp(12) + statusInset, dp(14), dp(88) + navInset)
+            setPadding(dp(20), dp(14) + statusInset, dp(20), dp(104) + navInset)
         }
         col.addView(header())
         bannerView()?.let { col.addView(it) }
@@ -678,10 +823,10 @@ class MainActivity : Activity() {
         // RenderEffect blur on this glow layer only; the nav itself
         // and all readable content stay unblurred).
         val navGlow = View(this).apply {
-            background = glassBg(TEAL, 0.28f, 36, lens = false)
+            background = glassBg(TEAL, 0.28f, 999, lens = false)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(64), Gravity.BOTTOM
-            ).apply { leftMargin = dp(20); rightMargin = dp(20)
+            ).apply { leftMargin = dp(24); rightMargin = dp(24)
                 bottomMargin = dp(10) + navInset }
         }
         applyGlowBlur(navGlow)
@@ -701,7 +846,7 @@ class MainActivity : Activity() {
             }
             if (top != statusInset || bottom != navInset) {
                 statusInset = top; navInset = bottom
-                col.setPadding(dp(14), dp(12) + statusInset, dp(14), dp(88) + navInset)
+                col.setPadding(dp(20), dp(14) + statusInset, dp(20), dp(104) + navInset)
                 (nav.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(12) + navInset
                 (navGlow.layoutParams as FrameLayout.LayoutParams).bottomMargin = dp(10) + navInset
                 nav.requestLayout(); navGlow.requestLayout()
@@ -753,12 +898,13 @@ class MainActivity : Activity() {
         .map { it.trim().trimStart('#', '-', '*', ' ') }.filter { it.isNotEmpty() }
         .joinToString("\n") { "\u2022 $it" }.ifBlank { "\u2022 Bug fixes and improvements" }
     private fun updateCard(): View = card().apply {
-        addView(tv("Update available: v$updateTag", 15f, INK, true))
-        addView(tv("You have v$VERSION. What's new:", 12f, MUTED))
+        addView(cardTitle("Update available: v$updateTag"))
+        addView(bodyText("You have v$VERSION. What's new:")
+            .apply { setPadding(0, dp(4), 0, dp(6)) })
         addView(ScrollView(this@MainActivity).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(110))
-            addView(tv(updateNotesText(), 13f, MUTED))
+            addView(tv(updateNotesText(), 13.5f, MUTED))
         })
         addView(btn("Download & install update") { downloadUpdate(updateUrl) })
         addView(btn("Later", false) { updateDismissed = true; render() })
@@ -786,7 +932,8 @@ class MainActivity : Activity() {
         val featureTv = tv("", 13.5f, INK).apply {
             setLineSpacing(0f, 1.3f)
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val dotsTv = tv("", 13f, TEAL, true).apply { gravity = Gravity.CENTER }
         fun showPage() {
@@ -824,29 +971,51 @@ class MainActivity : Activity() {
             addView(tv("Update available", 17f, INK, true))
             addView(tv("v$VERSION \u2192 v$updateTag", 13f, TEAL, true)
                 .apply { setPadding(0, dp(4), 0, dp(10)) })
-            addView(tv("What's new — swipe for more:", 12f, MUTED)
+            addView(tv("What's new:", 12.5f, MUTED)
                 .apply { setPadding(0, 0, 0, dp(8)) })
-            // Swipeable feature area (touch handled here only, so the
-            // buttons below keep their normal clicks).
+            // Feature area: scrollable so long notes are never cut,
+            // swipe + Prev/Next + dots to page through (buttons below
+            // always stay visible — fixed-size card).
             val swipeArea = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 background = glassBg(TEAL_SOFT, GlassTokens.CHIP_ALPHA, 16)
                 setPadding(dp(14), dp(12), dp(14), dp(12))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-                addView(featureTv)
-                addView(dotsTv)
+                addView(ScrollView(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                    addView(featureTv)
+                })
+                val navRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(8), 0, 0)
+                }
+                fun pageBtn(label: String, delta: Int) = TextView(this@MainActivity).apply {
+                    text = label; textSize = 13f; setTextColor(TEAL)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    gravity = Gravity.CENTER; minHeight = dp(48); minWidth = dp(64)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    setOnClickListener { slideTo(page + delta) }
+                }
+                navRow.addView(pageBtn("Prev", -1))
+                dotsTv.layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                navRow.addView(dotsTv)
+                navRow.addView(pageBtn("Next", 1))
+                addView(navRow)
                 var downX = 0f
                 setOnTouchListener { _, e ->
                     when (e.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> { downX = e.x; true }
+                        MotionEvent.ACTION_DOWN -> { downX = e.x; false }
                         MotionEvent.ACTION_UP -> {
                             val dx = e.x - downX
-                            if (dx < -dp(40)) slideTo(page + 1)
-                            else if (dx > dp(40)) slideTo(page - 1)
-                            true
+                            if (dx < -dp(48)) { slideTo(page + 1); true }
+                            else if (dx > dp(48)) { slideTo(page - 1); true }
+                            else false
                         }
-                        else -> true
+                        else -> false
                     }
                 }
             }
@@ -884,7 +1053,7 @@ class MainActivity : Activity() {
         private fun hitBlocked(v: View, x: Float, y: Float): Boolean {
             if (v.visibility != View.VISIBLE) return false
             if (x < v.left || x > v.right || y < v.top || y > v.bottom) return false
-            if (v is SeekBar || v is Switch || v is EditText) return true
+            if (v is SeekBar || v is GlassSwitchView || v is EditText) return true
             if (v is ViewGroup) for (i in 0 until v.childCount) {
                 val c = v.getChildAt(i)
                 if (hitBlocked(c, x - v.left + v.scrollX, y - v.top + v.scrollY)) return true
@@ -994,38 +1163,41 @@ class MainActivity : Activity() {
         val nav = FrameLayout(this).apply {
             // Glass bottom bar. NO elevation: kit white-band rule —
             // shadow silhouettes show through translucent glass.
+            // v3 tab pill: SurfaceAlpha glass over content, 999 shape.
             background = glassBg(if (dark) GlassTokens.SURFACE_DARK
                 else GlassTokens.SURFACE_LIGHT,
-                GlassTokens.FALLBACK_ALPHA, 32)
+                if (glassOn) GlassTokens.SURFACE_ALPHA else GlassTokens.GLASS_OFF_ALPHA, 999)
             elevation = 0f
-            minimumHeight = dp(56)
+            minimumHeight = dp(64)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
-            ).apply { leftMargin = dp(12); rightMargin = dp(12); bottomMargin = dp(12) + navInset }
+            ).apply { leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(12) + navInset }
         }
         val indicator = View(this).apply {
-            background = glassBg(TEAL_SOFT, GlassTokens.CHIP_ALPHA, 24)
-            layoutParams = FrameLayout.LayoutParams(dp(48), dp(44), Gravity.CENTER_VERTICAL)
+            // v3 indicator: surface @0.92 pill behind the selected tab.
+            background = glassBg(if (dark) Color.parseColor("#2C3540") else Color.WHITE,
+                GlassTokens.PANEL_ALPHA, 999)
+            layoutParams = FrameLayout.LayoutParams(dp(48), dp(50), Gravity.CENTER_VERTICAL)
         }
         nav.addView(indicator)
         val cells = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            minimumHeight = dp(56)
+            setPadding(dp(6), dp(7), dp(6), dp(7))
+            minimumHeight = dp(64)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         nav.addView(cells)
         fun cellWidth(): Float =
-            if (nav.width > 0) (nav.width - dp(16)).toFloat() / items.size else 0f
+            if (nav.width > 0) (nav.width - dp(12)).toFloat() / items.size else 0f
         fun indicatorX(index: Int): Float =
-            dp(8) + index * cellWidth() + dp(4)
+            dp(6) + index * cellWidth() + dp(3)
         fun placeIndicator(index: Int, animate: Boolean) {
             nav.post {
                 val cw = cellWidth(); if (cw <= 0f) return@post
                 val lp = indicator.layoutParams as FrameLayout.LayoutParams
-                lp.width = (cw - dp(8)).toInt().coerceAtLeast(dp(40))
-                lp.height = dp(44)
+                lp.width = (cw - dp(6)).toInt().coerceAtLeast(dp(40))
+                lp.height = dp(50)
                 indicator.layoutParams = lp
                 val target = indicatorX(index)
                 navIndicatorRef = indicator; navCellWidthPx = cw
@@ -1083,7 +1255,7 @@ class MainActivity : Activity() {
                             swiping = false
                             val cw = cellWidth()
                             val nearest = if (cw > 0f)
-                                ((indicator.translationX - dp(8) - dp(4)) / cw)
+                                ((indicator.translationX - dp(6) - dp(3)) / cw)
                                     .let { kotlin.math.round(it).toInt() }
                                     .coerceIn(0, items.lastIndex) else selIndex
                             if (e.actionMasked == MotionEvent.ACTION_UP &&
@@ -1106,14 +1278,15 @@ class MainActivity : Activity() {
             }
             val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                alpha = if (sel) 1f else GlassTokens.UNSELECTED_ALPHA
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-                ).apply { leftMargin = dp(4); rightMargin = dp(4); topMargin = dp(2); bottomMargin = dp(2) }
+                ).apply { leftMargin = dp(3); rightMargin = dp(3); topMargin = dp(2); bottomMargin = dp(2) }
             }
             inner.addView(ImageView(this).apply {
                 setImageResource(icon)
                 setColorFilter(if (sel) TEAL else MUTED)
-                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(21), dp(21)).apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                 }
                 if (sel && !reducedMotion()) {
@@ -1195,7 +1368,7 @@ class MainActivity : Activity() {
         savedScanners.sortByDescending { it.lastUsed }
         themeMode = pr.getString("theme", "System") ?: "System"
         glassOn = pr.getBoolean("glassOn", true)
-        glassIntensity = pr.getFloat("glassIntensity", 1f).coerceIn(0.4f, 1.6f)
+        glassIntensity = GlassTokens.clampIntensity(pr.getFloat("glassIntensity", 1f))
         choiceSaved = pr.getBoolean("hasChoice", false) || pr.contains("source")
         choice.source = pr.getString("source", "Flatbed") ?: "Flatbed"
         choice.dpi = pr.getInt("dpi", 300); choice.colorMode = pr.getString("color", "RGB24") ?: "RGB24"
@@ -1294,60 +1467,174 @@ class MainActivity : Activity() {
 
     // ---------- Home ----------
     private fun home(col: LinearLayout) {
+        // Hero: the one job of Home — scan, one tap, nothing else first.
+        col.addView(eyebrow("Scanner"))
         col.addView(card().apply {
             val ep = endpoint
             if (ep == null) {
-                addView(tv("No scanner connected", 18f, INK, true))
-                addView(tv("Set up your printer/scanner once in Settings, then scan here with one tap.",
-                    13f, MUTED).apply { setPadding(0, dp(6), 0, 0) })
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(iconTile(R.drawable.ic_scanner, TEAL, TEAL_SOFT, 52))
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(tv("No scanner connected", 18f, INK, true))
+                texts.addView(bodyText("Set up your printer/scanner once, " +
+                    "then scan here with one tap.").apply { setPadding(0, dp(4), 0, 0) })
+                row.addView(texts); addView(row)
                 addView(bigBtn("Set up scanner") { screen = Screen.SETTINGS; render() })
             } else {
-                addView(tv(caps?.makeModel?.ifEmpty { ep.name } ?: ep.name, 18f, INK, true))
-                addView(tv(status?.human() ?: "Connected", 13f, MUTED)
-                    .apply { setPadding(0, dp(4), 0, 0) })
-                addView(tv("${choice.source} · ${choice.dpi} DPI · ${colorLabel(choice.colorMode)} · " +
-                    "${choice.pageName} · PDF", 13f, MUTED))
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(iconTile(R.drawable.ic_scanner, TEAL, TEAL_SOFT, 52))
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(tv(caps?.makeModel?.ifEmpty { ep.name } ?: ep.name,
+                    18f, INK, true))
+                val statusRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, 0) }
+                statusRow.addView(statusDot(
+                    if (status?.problem() == null) GREEN else AMBER))
+                statusRow.addView(tv(status?.human() ?: "Connected", 13f, MUTED))
+                texts.addView(statusRow)
+                row.addView(texts); addView(row)
+                // Current settings at a glance, as quiet glass chips.
+                val summary = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(14), 0, 0) }
+                listOf(choice.source, "${choice.dpi} DPI",
+                    colorLabel(choice.colorMode), choice.pageName).forEach { label ->
+                    summary.addView(TextView(this@MainActivity).apply {
+                        text = label; textSize = 12f; setTextColor(MUTED)
+                        gravity = Gravity.CENTER
+                        background = glassBg(TEAL_SOFT, GlassTokens.CHIP_ALPHA, 999)
+                        setPadding(dp(10), dp(6), dp(10), dp(6))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
+                    })
+                }
+                addView(summary)
                 addView(bigBtn("Scan") { startScan() })
                 if (lastScanFailed) addView(btn("Retry scan", false) { startScan() })
-                addView(btn("Change source / settings", false) { screen = Screen.SCANNER; render() })
+                addView(btn("Scan settings", false) { screen = Screen.SCANNER; render() })
             }
         })
-        if (pages.isNotEmpty()) col.addView(card().apply {
-            addView(tv("Current document", 15f, INK, true))
-            addView(tv("${pages.size} page(s) ready to edit and export.", 13f, MUTED))
-            addView(btn("Edit & export pages") { screen = Screen.EDIT; render() })
-        })
+        if (pages.isNotEmpty()) {
+            col.addView(eyebrow("Current document"))
+            col.addView(card().apply {
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(iconTile(R.drawable.ic_pages, TEAL, TEAL_SOFT, 52))
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(tv("${pages.size} page${if (pages.size == 1) "" else "s"} ready",
+                    16f, INK, true))
+                texts.addView(bodyText("Edit, reorder and export as one PDF.")
+                    .apply { setPadding(0, dp(2), 0, 0) })
+                row.addView(texts); addView(row)
+                addView(btn("Edit & export pages") { screen = Screen.EDIT; render() })
+            })
+        }
+        col.addView(eyebrow("Recent"))
         val hist = Store.loadHistory(this).take(3)
         col.addView(card().apply {
-            addView(tv("Recent documents", 15f, INK, true))
-            if (hist.isEmpty()) addView(tv("No documents yet. Your scans will appear here.",
-                13f, MUTED).apply { setPadding(0, dp(4), 0, 0) })
-            else hist.forEach { h ->
-                addView(tv("${h.format} · ${h.pages} page(s) · ${Store.humanTime(h.time)}", 13f, MUTED)
-                    .apply { setPadding(0, dp(4), 0, 0) })
+            if (hist.isEmpty()) {
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(iconTile(R.drawable.ic_history, MUTED, TEAL_SOFT, 44))
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(cardTitle("No documents yet"))
+                texts.addView(bodyText("Your scans will appear here.")
+                    .apply { setPadding(0, dp(2), 0, 0) })
+                row.addView(texts); addView(row)
+            } else {
+                hist.forEachIndexed { i, h ->
+                    if (i > 0) addView(divider())
+                    val row = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(8), 0, dp(8)); minimumHeight = dp(52) }
+                    row.addView(TextView(this@MainActivity).apply {
+                        text = h.format; textSize = 11f; setTextColor(TEAL)
+                        gravity = Gravity.CENTER
+                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                        background = glassBg(TEAL_SOFT, GlassTokens.CHIP_ALPHA, 10)
+                        layoutParams = LinearLayout.LayoutParams(dp(48), dp(36)) })
+                    val texts = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
+                        layoutParams = LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                    texts.addView(tv("${h.pages} page${if (h.pages == 1) "" else "s"}",
+                        14.5f, INK))
+                    texts.addView(tv(Store.humanTime(h.time), 12.5f, MUTED))
+                    row.addView(texts); addView(row)
+                }
+                addView(btn("View history", false) { screen = Screen.HISTORY; render() })
             }
-            if (hist.isNotEmpty()) addView(btn("View history", false) { screen = Screen.HISTORY; render() })
         })
     }
 
     // ---------- Scanner ----------
     private fun scannerScreen(col: LinearLayout) {
         val ep = endpoint; val cp = caps
+        col.addView(eyebrow("Printer / scanner"))
         col.addView(card().apply {
-            addView(tv("Printer / scanner", 15f, INK, true))
             if (ep == null) {
-                addView(tv("No scanner connected yet.", 13f, MUTED).apply { setPadding(0, dp(4), 0, 0) })
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(iconTile(R.drawable.ic_scanner, MUTED, TEAL_SOFT, 48))
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(cardTitle("No scanner connected"))
+                texts.addView(bodyText("Connect once in Settings, then scan here.")
+                    .apply { setPadding(0, dp(2), 0, 0) })
+                row.addView(texts); addView(row)
                 addView(btn("Set up in Settings") { screen = Screen.SETTINGS; render() })
             } else {
-                addView(tv(cp?.makeModel?.ifEmpty { ep.name } ?: ep.name, 16f, INK, true)
-                    .apply { setPadding(0, dp(4), 0, 0) })
-                addView(tv("${ep.host}:${ep.port} · ${status?.human() ?: "Connected"}", 12f, MUTED))
-                addView(btn("Change printer", false) { screen = Screen.SETTINGS; render() })
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(iconTile(R.drawable.ic_scanner, TEAL, TEAL_SOFT, 48))
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(tv(cp?.makeModel?.ifEmpty { ep.name } ?: ep.name,
+                    16f, INK, true))
+                val statusRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(3), 0, 0) }
+                statusRow.addView(statusDot(
+                    if (status?.problem() == null) GREEN else AMBER))
+                statusRow.addView(tv("${ep.host} · ${status?.human() ?: "Connected"}",
+                    12.5f, MUTED))
+                texts.addView(statusRow)
+                row.addView(texts)
+                row.addView(TextView(this@MainActivity).apply {
+                    text = "Change"; textSize = 13.5f; setTextColor(TEAL)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    gravity = Gravity.CENTER; minHeight = dp(48)
+                    setPadding(dp(12), dp(10), dp(4), dp(10))
+                    setOnClickListener { screen = Screen.SETTINGS; render() }
+                })
+                addView(row)
             }
         })
         if (ep == null || cp == null) return
+        col.addView(eyebrow("Scan settings"))
         col.addView(card().apply {
-            addView(tv("Scan from", 15f, INK, true))
+            addView(tv("Scan from", 12.5f, MUTED, true))
             val row = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
@@ -1360,8 +1647,11 @@ class MainActivity : Activity() {
                 val sel = choice.source == src
                 val opt = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                    background = roundBg(if (sel) TEAL else CARD, 18, if (sel) null else BORDER)
-                    setPadding(dp(8), dp(10), dp(8), dp(10)); minimumHeight = dp(76)
+                    alpha = if (available) 1f else 0.45f
+                    background = if (sel) glassBg(TEAL, GlassTokens.SELECTED_ALPHA,
+                            GlassTokens.RADIUS_TOPBOX)
+                        else glassBg(CARD, GlassTokens.CARD_ALPHA, GlassTokens.RADIUS_TOPBOX)
+                    setPadding(dp(10), dp(14), dp(10), dp(14)); minimumHeight = dp(88)
                     layoutParams = LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         if (i == 0) rightMargin = dp(6) else leftMargin = dp(6)
@@ -1371,46 +1661,57 @@ class MainActivity : Activity() {
                         persistChoice(); render()
                     }
                 }
-                val fg = if (sel) Color.WHITE else if (available) INK else MUTED
-                opt.addView(tv(title, 15f, fg, true).apply { gravity = Gravity.CENTER })
-                opt.addView(tv(sub, 12f, if (sel) Color.WHITE else MUTED).apply {
-                    gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) })
-                if (!available) opt.addView(tv("(not available)", 11f, MUTED).apply {
+                val fg = if (sel) Color.WHITE else INK
+                opt.addView(tv(title, 15.5f, fg, true).apply { gravity = Gravity.CENTER })
+                opt.addView(tv(if (available) sub else "Not available", 12f,
+                    if (sel) GlassTokens.withAlpha(Color.WHITE, 0.85f) else MUTED).apply {
                     gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) })
                 row.addView(opt)
             }
             addView(row)
-            addView(tv("Page size", 12f, MUTED, true).apply { setPadding(0, dp(14), 0, 0) })
+            fun groupLabel(t: String) = tv(t, 12.5f, MUTED, true)
+                .apply { setPadding(0, dp(16), 0, dp(2)) }
+            addView(groupLabel("Page size"))
             val sizes = pageSizes(cp)
             addView(chipRow(sizes.map { it.first }, choice.pageName) { picked ->
                 val z = sizes.first { it.first == picked }
                 choice.pageName = z.first; choice.width300 = z.second; choice.height300 = z.third
                 persistChoice(); render()
             })
-            addView(tv("Color mode", 12f, MUTED, true))
+            addView(groupLabel("Colour mode"))
             addView(chipRow(cp.colorModes.map { colorLabel(it) }, colorLabel(choice.colorMode)) { picked ->
                 choice.colorMode = cp.colorModes.first { colorLabel(it) == picked }
                 persistChoice(); render()
             })
-            addView(tv("DPI", 12f, MUTED, true))
+            addView(groupLabel("Resolution (DPI)"))
             addView(chipRow(cp.resolutionsFor(choice.source).map { it.toString() },
                 cp.clampDpi(choice.source, choice.dpi).toString()) {
                 choice.dpi = it.toInt(); persistChoice(); render()
             })
-            addView(tv("Format", 12f, MUTED, true))
+            addView(groupLabel("Format"))
             addView(chipRow(cp.imageFormats().map { formatLabel(it) }, formatLabel(choice.format)) { picked ->
                 choice.format = cp.imageFormats().first { formatLabel(it) == picked }
                 persistChoice(); render()
             })
-            addView(btn(if (advancedOpen) "Hide advanced" else "Advanced", false) {
-                advancedOpen = !advancedOpen; render()
-            })
+            addView(divider())
+            // Advanced stays hidden behind one quiet row.
+            val advRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(52)
+                setOnClickListener { advancedOpen = !advancedOpen; render() }
+            }
+            advRow.addView(tv("Advanced", 14.5f, INK).apply {
+                layoutParams = LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            advRow.addView(tv(if (advancedOpen) "\u25B2" else "\u25BC", 12f, MUTED))
+            addView(advRow)
             if (advancedOpen) {
                 if (cp.duplex && choice.source == "ADF")
                     addView(toggleRow("Duplex (both sides)", "Scanner advertises duplex ADF.",
                         choice.duplex) { choice.duplex = it; persistChoice() })
                 addView(btn("Refresh status", false) { refreshStatus() })
-                status?.problem()?.let { addView(tv(it, 13f, AMBER)) }
+                status?.problem()?.let { addView(tv(it, 13.5f, AMBER)
+                    .apply { setPadding(0, dp(10), 0, 0) }) }
             }
             addView(bigBtn("Scan") { startScan() })
             if (lastScanFailed) addView(btn("Retry scan", false) { startScan() })
@@ -1419,22 +1720,24 @@ class MainActivity : Activity() {
 
     // Printer/scanner setup lives in Settings only.
     private fun setupCards(col: LinearLayout) {
+        col.addView(eyebrow("Saved scanners"))
         col.addView(card().apply {
-            addView(tv("Saved scanners / printers", 15f, INK, true))
-            addView(tv("Every scanner you have connected to before. Tap one to connect. " +
-                "Online/offline is checked automatically.", 13f, MUTED)
+            addView(cardTitle("Saved scanners / printers"))
+            addView(bodyText("Every scanner you have connected to before. Tap one to connect. " +
+                "Online/offline is checked automatically.")
                 .apply { setPadding(0, dp(4), 0, 0) })
             if (savedScanners.isEmpty())
-                addView(tv("No saved scanners yet. Connect once below and it will be saved here.",
-                    13f, MUTED).apply { setPadding(0, dp(8), 0, 0) })
+                addView(bodyText("No saved scanners yet. Connect once below and it will be saved here.")
+                    .apply { setPadding(0, dp(8), 0, 0) })
             savedScanners.forEach { sv ->
                 val ep = sv.ep
                 val isCurrent = endpoint?.let { savedKey(it) } == savedKey(ep) && caps != null
                 val checking = checkingSaved.contains(savedKey(ep))
                 val row = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = roundBg(CARD, 14, if (isCurrent) TEAL else BORDER)
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = glassBg(if (isCurrent) TEAL_SOFT else CARD,
+                        GlassTokens.CARD_ALPHA, 16, if (isCurrent) TEAL else null)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { topMargin = dp(8) }
@@ -1445,14 +1748,11 @@ class MainActivity : Activity() {
                 }
                 val dotColor = when {
                     checking -> AMBER
-                    sv.online == true -> Color.parseColor(if (dark) "#4ADE80" else "#12805C")
+                    sv.online == true -> GREEN
                     sv.online == false -> RED
                     else -> MUTED
                 }
-                titleRow.addView(TextView(this@MainActivity).apply {
-                    text = "\u25CF"; textSize = 12f; setTextColor(dotColor)
-                    setPadding(0, 0, dp(8), 0)
-                })
+                titleRow.addView(statusDot(dotColor))
                 titleRow.addView(tv(ep.name, 15f, INK, true).apply {
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1496,8 +1796,8 @@ class MainActivity : Activity() {
         })
         endpoint?.let { ep ->
             col.addView(card().apply {
-                addView(tv("Connected printer / scanner", 15f, INK, true))
-                addView(tv(caps?.makeModel?.ifEmpty { ep.name } ?: ep.name, 14f, INK)
+                addView(cardTitle("Connected printer / scanner"))
+                addView(tv(caps?.makeModel?.ifEmpty { ep.name } ?: ep.name, 14.5f, INK)
                     .apply { setPadding(0, dp(4), 0, 0) })
                 addView(tv("${ep.scheme}://${ep.host}:${ep.port}${ep.path}", 12f, MUTED))
                 status?.let { addView(tv("Status: ${it.human()}", 13f, MUTED)) }
@@ -1507,10 +1807,11 @@ class MainActivity : Activity() {
                 })
             })
         }
+        col.addView(eyebrow("Add a scanner"))
         col.addView(card().apply {
-            addView(tv("Find printers / scanners", 16f, INK, true))
-            addView(tv("Searching this Wi-Fi for eSCL scanners. One entry per device " +
-                "(best connection kept).", 13f, MUTED))
+            addView(cardTitle("Find printers / scanners"))
+            addView(bodyText("Searching this Wi-Fi for eSCL scanners. One entry per device " +
+                "(best connection kept).").apply { setPadding(0, dp(4), 0, 0) })
             if (discovering) addView(btn("Stop searching", false) { stopDiscovery(); render() })
             else addView(btn("Search Wi-Fi") { startDiscovery() })
             if (discovered.isEmpty() && !discovering)
@@ -1518,8 +1819,8 @@ class MainActivity : Activity() {
             discovered.forEach { ep ->
                 val row = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = roundBg(CARD, 14, BORDER)
-                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    background = glassBg(CARD, GlassTokens.CARD_ALPHA, 16)
+                    setPadding(dp(14), dp(12), dp(14), dp(12)); minimumHeight = dp(56)
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
                     ).apply { topMargin = dp(8) }
@@ -1565,14 +1866,14 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            headTexts.addView(tv("Manual connection", 15f, INK, true))
+            headTexts.addView(cardTitle("Manual connection"))
             headTexts.addView(subtitle)
             head.addView(headTexts)
             head.addView(chevron)
             addView(head)
             body.addView(field("IP address or hostname", mHost, "192.168.1.50") { mHost = it })
             body.addView(field("Port", mPort, "443", numeric = true) { mPort = it })
-            body.addView(tv("Connection", 12f, MUTED, true))
+            body.addView(tv("Connection", 12.5f, MUTED, true))
             body.addView(chipRow(listOf("https", "http"), mScheme) { mScheme = it; render() })
             body.addView(field("eSCL path", mPath, "/eSCL") { mPath = it })
             body.addView(toggleRow("Allow self-signed certificate",
@@ -1997,10 +2298,20 @@ class MainActivity : Activity() {
         editGen++; val gen = editGen
         val newBitmaps = mutableListOf<Bitmap>()
         recycleLater(shownBitmaps.toList()); shownBitmaps = newBitmaps
+        col.addView(eyebrow("Document"))
         if (pages.isEmpty()) {
             col.addView(card().apply {
-                addView(tv("No pages yet", 16f, INK, true))
-                addView(tv("Scan from a network scanner, or import an image to test editing and export.", 13f, MUTED))
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(iconTile(R.drawable.ic_pages, MUTED, TEAL_SOFT, 52))
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(tv("No pages yet", 16f, INK, true))
+                texts.addView(bodyText("Scan from a network scanner, or import an image " +
+                    "to test editing and export.").apply { setPadding(0, dp(2), 0, 0) })
+                row.addView(texts); addView(row)
                 addView(bigBtn("+  Scan a page") { scanAnotherPage() })
                 addView(btn("Go to scanner", false) { screen = Screen.SCANNER; render() })
                 addView(btn("Import an image", false) { importImage() })
@@ -2013,7 +2324,8 @@ class MainActivity : Activity() {
         pages.forEachIndexed { i, p ->
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                background = roundBg(CARD, 14, if (i == selected) TEAL else BORDER)
+                background = glassBg(if (i == selected) TEAL_SOFT else CARD,
+                    GlassTokens.CARD_ALPHA, 16, if (i == selected) TEAL else null)
                 setPadding(dp(6), dp(6), dp(6), dp(6))
                 layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.WRAP_CONTENT)
                     .apply { rightMargin = dp(8) }
@@ -2027,9 +2339,10 @@ class MainActivity : Activity() {
                 setOnDragListener { v, ev ->
                     when (ev.action) {
                         DragEvent.ACTION_DRAG_ENTERED -> {
-                            v.background = roundBg(TEAL_SOFT, 14, TEAL); true }
+                            v.background = glassBg(TEAL_SOFT, GlassTokens.PANEL_ALPHA, 16, TEAL); true }
                         DragEvent.ACTION_DRAG_EXITED -> {
-                            v.background = roundBg(CARD, 14, if (i == selected) TEAL else BORDER); true }
+                            v.background = glassBg(if (i == selected) TEAL_SOFT else CARD,
+                                GlassTokens.CARD_ALPHA, 16, if (i == selected) TEAL else null); true }
                         DragEvent.ACTION_DROP -> {
                             val dragId = ev.localState as? String
                             val from = pages.indexOfFirst { it.id == dragId }
@@ -2046,7 +2359,7 @@ class MainActivity : Activity() {
             }
             cell.addView(ImageView(this).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                background = roundBg(TEAL_SOFT, 8)
+                background = glassBg(TEAL_SOFT, GlassTokens.PANEL_ALPHA, 10)
                 layoutParams = LinearLayout.LayoutParams(dp(60), dp(80))
                 loadPageBitmap(this, p, 160, gen, newBitmaps)
             })
@@ -2056,7 +2369,7 @@ class MainActivity : Activity() {
         // "+" tile at the end of the page strip: scan + append to this document.
         thumbs.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-            background = roundBg(TEAL_SOFT, 14, TEAL)
+            background = glassBg(TEAL_SOFT, GlassTokens.PANEL_ALPHA, 16, TEAL)
             setPadding(dp(6), dp(6), dp(6), dp(6))
             layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.MATCH_PARENT)
                 .apply { rightMargin = dp(8) }
@@ -2081,7 +2394,7 @@ class MainActivity : Activity() {
             val head = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             }
-            head.addView(tv("Editor \u00b7 Page ${selected + 1} of ${pages.size}", 15f, INK, true)
+            head.addView(cardTitle("Page ${selected + 1} of ${pages.size}")
                 .apply {
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -2098,7 +2411,9 @@ class MainActivity : Activity() {
                 visualScale = page.scale,
                 onDone = { saveRender() })
             { dl, dt, dr, db -> applyDisplayedCrop(page, dl, dt, dr, db) }.apply {
-                background = roundBg(TEAL_SOFT, 14)
+                // Frame/panel glass only — page image never tinted.
+                background = glassBg(TEAL_SOFT, GlassTokens.PANEL_ALPHA,
+                    GlassTokens.RADIUS_PANEL)
                 contentDescription = "Page ${selected + 1} editor. Drag the crop " +
                     "handles to crop, pinch to zoom, double-tap to toggle zoom."
                 layoutParams = LinearLayout.LayoutParams(
@@ -2151,7 +2466,7 @@ class MainActivity : Activity() {
         // Adjust: only brightness, contrast, straighten, resize, grayscale.
         // (Crop is the handles on the preview above — no duplicate sliders.)
         col.addView(card().apply {
-            addView(tv("Adjust page ${selected + 1}", 15f, INK, true))
+            addView(cardTitle("Adjust page ${selected + 1}"))
             addView(slider("Brightness", page.brightness + 100, 200,
                 { "${it - 100}" }) { page.brightness = it - 100 })
             addView(slider("Contrast", page.contrast + 100, 200,
@@ -2168,9 +2483,9 @@ class MainActivity : Activity() {
         })
         // Save / export: one place, PDF first.
         col.addView(card().apply {
-            addView(tv("Save / export ${pages.size} page(s)", 15f, INK, true))
-            addView(tv("Tap + above to scan more pages into this same document, " +
-                "then export one PDF with all pages.", 12f, MUTED)
+            addView(cardTitle("Save / export ${pages.size} page(s)"))
+            addView(bodyText("Tap + above to scan more pages into this same document, " +
+                "then export one PDF with all pages.")
                 .apply { setPadding(0, dp(4), 0, 0) })
             addView(bigBtn("Export PDF (${pages.size} page${if (pages.size == 1) "" else "s"}) to Downloads") { exportPdf(share = false) })
             addView(btn("Share PDF", false) { exportPdf(share = true) })
@@ -2247,7 +2562,7 @@ class MainActivity : Activity() {
         })
         bar.addView(Button(this).apply {
             text = "Reset zoom"; isAllCaps = false; setTextColor(Color.WHITE)
-            background = roundBg(TEAL, 18); minHeight = dp(44)
+            background = glassBg(TEAL, GlassTokens.SELECTED_ALPHA, 999); minHeight = dp(48)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) }
@@ -2255,7 +2570,7 @@ class MainActivity : Activity() {
         })
         bar.addView(Button(this).apply {
             text = "Close"; isAllCaps = false; setTextColor(Color.WHITE)
-            background = roundBg(TEAL, 18); minHeight = dp(44)
+            background = glassBg(TEAL, GlassTokens.SELECTED_ALPHA, 999); minHeight = dp(48)
             setOnClickListener { dialog.dismiss() }
         })
         root.addView(bar, FrameLayout.LayoutParams(
@@ -2272,18 +2587,26 @@ class MainActivity : Activity() {
     private fun slider(label: String, value: Int, max: Int,
                        format: (Int) -> String = { it.toString() },
                        onSet: (Int) -> Unit): View {
-        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, 0) }
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, 0) }
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        head.addView(tv(label, 13f, INK).apply {
+        head.addView(tv(label, 13.5f, INK).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
-        val valTv = tv(format(value.coerceIn(0, max)), 13f, MUTED)
+        val valTv = tv(format(value.coerceIn(0, max)), 13.5f, MUTED)
         head.addView(valTv); wrap.addView(head)
         wrap.addView(SeekBar(this).apply {
             this.max = max; progress = value.coerceIn(0, max)
-            progressTintList = ColorStateList.valueOf(TEAL)
-            thumbTintList = ColorStateList.valueOf(TEAL)
+            // v3 GlassSlider values: fill #0A84FF, track neutral@0.35,
+            // 26dp white thumb, 48dp target.
+            progressTintList = ColorStateList.valueOf(GlassTokens.SLIDER_FILL)
             progressBackgroundTintList = ColorStateList.valueOf(
-                GlassTokens.withAlpha(TEAL, 0.22f))
+                GlassTokens.withAlpha(MUTED, 0.35f))
+            thumb = GlassDrawable(Color.WHITE, GlassTokens.TOGGLE_THUMB_ALPHA,
+                dp(13).toFloat(), dark, resources.displayMetrics.density,
+                GlassTokens.withAlpha(Color.WHITE, 0.7f), glassOn, glassIntensity)
+                .apply { setBounds(0, 0, dp(26), dp(26)) }
+            splitTrack = false
+            minimumHeight = dp(48)
+            setPadding(dp(13), 0, dp(13), 0)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (fromUser) { onSet(p); valTv.text = format(p) }
@@ -2344,24 +2667,57 @@ class MainActivity : Activity() {
     // ---------- History ----------
     private fun historyScreen(col: LinearLayout) {
         val hist = Store.loadHistory(this)
+        col.addView(eyebrow("Exports"))
         if (hist.isEmpty()) {
             col.addView(card().apply {
-                addView(tv("No exports yet", 16f, INK, true))
-                addView(tv("PDF and image exports will appear here.", 13f, MUTED))
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(iconTile(R.drawable.ic_history, MUTED, TEAL_SOFT, 52))
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(tv("No exports yet", 16f, INK, true))
+                texts.addView(bodyText("PDF and image exports will appear here.")
+                    .apply { setPadding(0, dp(2), 0, 0) })
+                row.addView(texts); addView(row)
             }); return
         }
-        hist.forEach { h ->
-            col.addView(card().apply {
-                addView(tv("${h.format} · ${h.pages} page(s)", 15f, INK, true))
-                addView(tv("${h.scanner} · ${Store.humanTime(h.time)}", 12f, MUTED))
+        col.addView(card().apply {
+            hist.forEachIndexed { i, h ->
+                if (i > 0) addView(divider())
                 val f = File(h.file)
-                addView(tv(if (f.exists()) f.name else "File no longer in app storage (Downloads copy may remain)",
-                    12f, MUTED))
-                if (f.exists()) addView(btn("Share", false) {
-                    shareFile(f, when (h.format) { "PDF" -> "application/pdf"; "PNG" -> "image/png"; else -> "image/jpeg" })
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(10), 0, dp(10)); minimumHeight = dp(60) }
+                row.addView(TextView(this@MainActivity).apply {
+                    text = h.format; textSize = 11f; setTextColor(TEAL)
+                    gravity = Gravity.CENTER
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    background = glassBg(TEAL_SOFT, GlassTokens.CHIP_ALPHA, 10)
+                    layoutParams = LinearLayout.LayoutParams(dp(52), dp(40)) })
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(tv("${h.pages} page${if (h.pages == 1) "" else "s"} · ${h.scanner}",
+                    14.5f, INK))
+                texts.addView(tv(Store.humanTime(h.time) +
+                    if (f.exists()) "" else " · file no longer in app storage",
+                    12.5f, MUTED))
+                row.addView(texts)
+                if (f.exists()) row.addView(TextView(this@MainActivity).apply {
+                    text = "Share"; textSize = 13.5f; setTextColor(TEAL)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    gravity = Gravity.CENTER; minHeight = dp(48)
+                    setPadding(dp(12), dp(10), dp(4), dp(10))
+                    setOnClickListener {
+                        shareFile(f, when (h.format) { "PDF" -> "application/pdf"
+                            "PNG" -> "image/png"; else -> "image/jpeg" }) }
                 })
-            })
-        }
+                addView(row)
+            }
+        })
         col.addView(btn("Clear history", false) { Store.clearHistory(this); render() })
     }
 
@@ -2371,30 +2727,20 @@ class MainActivity : Activity() {
         // posted so it never re-renders mid-render).
         if (System.currentTimeMillis() - lastSavedCheckAt > 20_000L)
             savedHandler.post { checkSavedScanners() }
+        col.addView(eyebrow("Appearance"))
         col.addView(card().apply {
-            addView(tv("Theme", 15f, INK, true))
-            val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            listOf("System", "Light", "Dark").forEach { mode ->
-                row.addView(Button(this@MainActivity).apply {
-                    text = mode; textSize = 13f; isAllCaps = false; stateListAnimator = null
-                    setTextColor(if (themeMode == mode) Color.WHITE else INK)
-                    background = roundBg(if (themeMode == mode) TEAL else CARD, 18,
-                        if (themeMode == mode) null else BORDER)
-                    minHeight = dp(44)
-                    layoutParams = LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
-                    setOnClickListener { themeMode = mode; render() }
-                })
-            }
-            addView(row)
+            addView(cardTitle("Theme"))
+            addView(segmented(listOf("System", "Light", "Dark"), themeMode) { mode ->
+                themeMode = mode; render() })
+            addView(divider())
             addView(toggleRow("Liquid Glass",
                 "Translucent glass bars, cards and dialogs. Off = plain surfaces.",
                 glassOn) { glassOn = it; saveSaved(); render() })
             if (glassOn) {
-                addView(tv("Glass intensity", 12f, MUTED, true)
-                    .apply { setPadding(0, dp(6), 0, 0) })
+                addView(tv("Glass intensity", 12.5f, MUTED, true)
+                    .apply { setPadding(0, dp(8), 0, 0) })
                 val labels = listOf("Low" to 0.6f, "Normal" to 1f, "High" to 1.4f)
-                addView(chipRow(labels.map { it.first },
+                addView(segmented(labels.map { it.first },
                     labels.minByOrNull { kotlin.math.abs(it.second - glassIntensity) }!!.first
                 ) { picked ->
                     glassIntensity = labels.first { it.first == picked }.second
@@ -2403,45 +2749,56 @@ class MainActivity : Activity() {
             }
         })
         setupCards(col)
+        col.addView(eyebrow("About"))
         col.addView(card().apply {
-            addView(tv("App", 15f, INK, true))
-            addView(tv("Xscanner For Mobile v$VERSION", 13f, MUTED))
-            addView(tv("Updates are checked on open from GitHub Releases and verified " +
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            row.addView(iconTile(R.drawable.ic_scanner, TEAL, TEAL_SOFT, 44))
+            val texts = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+            texts.addView(cardTitle("Xscanner For Mobile"))
+            texts.addView(bodyText("Version $VERSION"))
+            row.addView(texts); addView(row)
+            addView(bodyText("Updates are checked on open from GitHub Releases and verified " +
                 "(checksum, app and version) before installing. No account, no server, " +
                 "documents stay on this phone unless you share them and are excluded " +
                 "from Android backup. Plain http and self-signed certificates are " +
                 "only allowed for a scanner on your own Wi-Fi/LAN, and self-signed " +
-                "trust always asks you first.", 13f, MUTED))
+                "trust always asks you first.").apply { setPadding(0, dp(12), 0, 0) })
             addView(btn("Check for update") { checkUpdate(manual = true) })
         })
         col.addView(card().apply {
-            addView(tv("Scanner support — honest limits", 15f, INK, true))
-            addView(tv("• Works with network scanners that expose eSCL / AirScan / Mopria Scan.\n" +
+            addView(cardTitle("Scanner support — honest limits"))
+            addView(bodyText("• Works with network scanners that expose eSCL / AirScan / Mopria Scan.\n" +
                 "• Support depends on model and firmware; no brand is universally guaranteed.\n" +
                 "• USB-only scanners and Windows WIA/TWAIN drivers do not work directly on Android.\n" +
-                "• OCR and searchable PDF are planned for a later phase, not in this version.",
-                13f, MUTED))
+                "• OCR and searchable PDF are planned for a later phase, not in this version.")
+                .apply { setPadding(0, dp(6), 0, 0) })
         })
         col.addView(card().apply {
-            addView(tv("Open-source licences", 15f, INK, true))
-            addView(tv("Kotlin standard library — Apache License 2.0.\n" +
+            addView(cardTitle("Open-source licences"))
+            addView(bodyText("Kotlin standard library — Apache License 2.0.\n" +
                 "Android platform APIs — Apache License 2.0.\n" +
                 "No paid SDKs, no vendor scanner SDKs, no cloud OCR.\n" +
-                "eSCL is implemented from the public protocol behavior of user-owned devices.",
-                13f, MUTED))
+                "eSCL is implemented from the public protocol behavior of user-owned devices.")
+                .apply { setPadding(0, dp(6), 0, 0) })
         })
+        col.addView(eyebrow("Data"))
         col.addView(card().apply {
-            addView(tv("Data", 15f, INK, true))
             addView(btn("Clear scan history", false) { Store.clearHistory(this@MainActivity); toast("History cleared") })
             addView(btn("Clear current document", false) {
                 pages.forEach { File(it.file).delete() }; pages.clear(); saveRender(); toast("Document cleared")
             })
         })
+        col.addView(eyebrow("Diagnostics"))
         col.addView(card().apply {
-            addView(tv("Scanner diagnostic", 15f, INK, true))
-            addView(tv("If scanning fails, copy or share this log. It contains the scanner " +
+            addView(cardTitle("Scanner diagnostic"))
+            addView(bodyText("If scanning fails, copy or share this log. It contains the scanner " +
                 "capabilities, exact scan request XML and scanner reply. It may contain your " +
-                "scanner IP and serial number — share only with someone you trust.", 13f, MUTED))
+                "scanner IP and serial number — share only with someone you trust.")
+                .apply { setPadding(0, dp(6), 0, 0) })
             addView(btn("Copy diagnostic log", false) {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                 cm.setPrimaryClip(android.content.ClipData.newPlainText("Xscanner diagnostic", Diag.text()))
