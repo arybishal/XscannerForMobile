@@ -69,3 +69,24 @@ Build: `python3 build.py` (manual aapt2/kotlinc/d8 pipeline; signing key in
 - Launch audit: corrupt session/prefs fall back safely, background
   update check never blocks or errors app opening. Update card:
   fixed size, scrollable features, Prev/Next + dots, buttons visible.
+
+## v0.2.6 — Clean professional UI (approved mockup)
+- Complete visual reset per Bishal-approved mockup after v0.2.5 phone
+  screenshots were rejected: white background/black text in light,
+  charcoal/white in dark, flat soft-grey cards (#F7F7F8 / #1C1C1F)
+  with hairline borders and radius 18, divider list rows, black
+  primary buttons (radius 14), black selected chips, blue accent
+  (#2563EB / #60A5FA) for links only, generous whitespace, 28sp
+  screen titles, one-line scanner names.
+- No ambient gradients, no teal pills, no glossy bevels, no floating
+  nav pill, no grey gradient slabs. Bottom nav is a clean full-width
+  bar with top hairline; content padding guarantees it never overlaps
+  or clips content. Liquid Glass is now only a subtle frosted alpha
+  on the nav bar/dialogs when the glass switch is on.
+- Home meta row (Source/Quality/Mode/Size) replaces summary chips;
+  Current document and Recent are divider list rows with chevron/Share;
+  Scanner option tiles are white with ink selected border; Settings
+  saved scanners are a divider list with no duplicate Connected button.
+- Nothing removed; scan/editor logic files byte-identical to v0.2.5,
+  editor image untinted, one-step Back, updater unchanged.
+- Static-verified only; phone test pending against the mockup.
