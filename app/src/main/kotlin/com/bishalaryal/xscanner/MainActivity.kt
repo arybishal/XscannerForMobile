@@ -44,7 +44,8 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.2.6"; const val REQ_IMPORT = 41 }
+    companion object { const val VERSION = "0.2.6"; const val REQ_IMPORT = 41
+        const val REQ_SAF_PDF = 42; const val REQ_SAF_IMAGES = 43 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -127,6 +128,8 @@ class MainActivity : Activity() {
     private var resolving = false
 
     private var pages = mutableListOf<PageItem>()
+    private var exportName = ""        // editable, date default set on Pages
+    private var exportQuality = "Balanced"  // Small | Balanced | High
     private var selected = 0
     // Pages bitmap lifecycle: decode off the UI thread, recycle the previous
     // screen's bitmaps after the new tree is shown. Without this every
@@ -2280,6 +2283,57 @@ class MainActivity : Activity() {
     }
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SAF_PDF && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            busy = true; busyText = "Building PDF…"; render()
+            val snapshot = pages.toList()
+            io.execute {
+                try {
+                    val file = buildPdf(snapshot)
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { it.copyTo(out) } }
+                        ?: throw Exception("Could not write to the chosen file")
+                    runOnUiThread { busy = false
+                        showBanner("PDF saved to your chosen folder (${Store.humanSize(file.length())})") }
+                } catch (e: Throwable) {
+                    runOnUiThread { busy = false; showBanner("Save failed: ${e.message}", true) }
+                }
+            }
+            return
+        }
+        if (requestCode == REQ_SAF_IMAGES && resultCode == RESULT_OK) {
+            val tree = data?.data ?: return
+            busy = true; busyText = "Exporting images…"; render()
+            val snapshot = pages.toList()
+            io.execute {
+                try {
+                    val files = Store.exportImages(this, snapshot, exportBase(),
+                        false, exportQuality)
+                    val docId = android.provider.DocumentsContract
+                        .getTreeDocumentId(tree)
+                    val dirUri = android.provider.DocumentsContract
+                        .buildDocumentUriUsingTree(tree, docId)
+                    var saved = 0
+                    files.forEach { f ->
+                        val child = android.provider.DocumentsContract.createDocument(
+                            contentResolver, dirUri, "image/jpeg", f.name)
+                        if (child != null) {
+                            contentResolver.openOutputStream(child)?.use { out ->
+                                f.inputStream().use { it.copyTo(out) } }
+                            saved++
+                        }
+                    }
+                    Store.addHistory(this, Store.HistoryEntry(System.currentTimeMillis(),
+                        endpoint?.name ?: "Imported", snapshot.size, "JPEG",
+                        files.firstOrNull()?.absolutePath ?: "", exportBase()))
+                    runOnUiThread { busy = false
+                        showBanner("$saved image(s) saved to your chosen folder") }
+                } catch (e: Throwable) {
+                    runOnUiThread { busy = false; showBanner("Save failed: ${e.message}", true) }
+                }
+            }
+            return
+        }
         if (requestCode == REQ_IMPORT && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             io.execute {
@@ -2485,10 +2539,24 @@ class MainActivity : Activity() {
             addView(bodyText("Tap + above to scan more pages into this same document, " +
                 "then export one PDF with all pages.")
                 .apply { setPadding(0, dp(4), 0, 0) })
+            if (exportName.isBlank()) exportName = "Xscanner_${Store.stamp()}"
+            addView(field("File name", exportName, "Xscanner_20270101_120000") {
+                exportName = it })
+            addView(tv("Compression", 12.5f, MUTED, true))
+            addView(chipRow(listOf("Small", "Balanced", "High"), exportQuality) {
+                exportQuality = it; render() })
+            addView(bodyText("Estimated PDF size: about " +
+                Store.humanSize(Store.estimateBytes(pages, exportQuality)) +
+                " \u00B7 page size ${choice.pageName}"))
             addView(bigBtn("Export PDF \u00B7 ${pages.size} page${if (pages.size == 1) "" else "s"}") { exportPdf(share = false) })
             addView(btn("Share PDF", false) { exportPdf(share = true) })
+            addView(btn("Save PDF to a folder\u2026", false) { safSavePdf() })
+            addView(actionRow(
+                smallBtn("Print PDF") { printPdf() },
+                smallBtn("Open PDF") { openPdf() }))
             addView(btn("Save JPEG pages to Downloads", false) { exportImages(png = false) })
             addView(btn("Save PNG pages to Downloads", false) { exportImages(png = true) })
+            addView(btn("Save JPEG pages to a folder\u2026", false) { safSaveImages() })
             addView(btn("Clear document", false) {
                 GlassAlertBuilder()
                     .setTitle("Clear all pages?")
@@ -2615,35 +2683,125 @@ class MainActivity : Activity() {
         })
         return wrap
     }
+    private fun exportBase(): String =
+        Store.safeFileName(exportName, "Xscanner_${Store.stamp()}")
+            .removeSuffix(".pdf").removeSuffix(".PDF")
+    private fun buildPdf(snapshot: List<PageItem>): File {
+        val name = exportBase() + ".pdf"
+        val file = Store.exportPdf(this, snapshot, name, exportQuality,
+            choice.width300, choice.height300)
+        Store.addHistory(this, Store.HistoryEntry(System.currentTimeMillis(),
+            endpoint?.name ?: "Imported", snapshot.size, "PDF", file.absolutePath,
+            exportBase()))
+        return file
+    }
     private fun exportPdf(share: Boolean) {
+        if (busy) return
         busy = true; busyText = "Building PDF…"; render()
         val snapshot = pages.toList()
         io.execute {
             try {
-                val name = "Xscanner_${Store.stamp()}.pdf"
-                val file = Store.exportPdf(this, snapshot, name)
-                Store.addHistory(this, Store.HistoryEntry(System.currentTimeMillis(),
-                    endpoint?.name ?: "Imported", snapshot.size, "PDF", file.absolutePath))
+                val file = buildPdf(snapshot)
                 if (share) runOnUiThread { busy = false; render(); shareFile(file, "application/pdf") }
                 else {
                     val where = Store.saveToDownloads(this, file, "application/pdf")
-                    runOnUiThread { busy = false; showBanner("PDF saved to $where") }
+                    runOnUiThread { busy = false; showBanner("PDF saved to $where (${Store.humanSize(file.length())})") }
                 }
             } catch (e: Throwable) {
                 runOnUiThread { busy = false; showBanner("PDF export failed: ${e.message}", true) }
             }
         }
     }
+    private fun safSavePdf() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                type = "application/pdf"; addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_TITLE, exportBase() + ".pdf")
+            }, REQ_SAF_PDF)
+        } catch (e: Exception) { showBanner("No file picker available: ${e.message}", true) }
+    }
+    private fun safSaveImages() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_SAF_IMAGES)
+        } catch (e: Exception) { showBanner("No folder picker available: ${e.message}", true) }
+    }
+    private fun printPdf() {
+        if (busy) return
+        busy = true; busyText = "Building PDF…"; render()
+        val snapshot = pages.toList()
+        io.execute {
+            try {
+                val file = buildPdf(snapshot)
+                runOnUiThread {
+                    busy = false; render()
+                    try {
+                        val pm = getSystemService(Context.PRINT_SERVICE)
+                            as android.print.PrintManager
+                        pm.print(exportBase(), PdfPrintAdapter(file), null)
+                    } catch (e: Exception) {
+                        showBanner("Printing unavailable: ${e.message}", true) }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false; showBanner("PDF export failed: ${e.message}", true) }
+            }
+        }
+    }
+    private inner class PdfPrintAdapter(private val file: File) :
+        android.print.PrintDocumentAdapter() {
+        override fun onLayout(old: android.print.PrintAttributes?,
+            new: android.print.PrintAttributes,
+            cancel: android.os.CancellationSignal?,
+            cb: LayoutResultCallback, extras: Bundle?) {
+            cb.onLayoutFinished(android.print.PrintDocumentInfo.Builder(file.name)
+                .setContentType(android.print.PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                .build(), true)
+        }
+        override fun onWrite(pagesOut: Array<out android.print.PageRange>,
+            dest: android.os.ParcelFileDescriptor,
+            cancel: android.os.CancellationSignal, cb: WriteResultCallback) {
+            try {
+                java.io.FileOutputStream(dest.fileDescriptor).use { out ->
+                    file.inputStream().use { it.copyTo(out) } }
+                cb.onWriteFinished(arrayOf(android.print.PageRange.ALL_PAGES))
+            } catch (e: Exception) { cb.onWriteFailed(e.message) }
+        }
+    }
+    private fun openPdf() {
+        if (busy) return
+        busy = true; busyText = "Building PDF…"; render()
+        val snapshot = pages.toList()
+        io.execute {
+            try {
+                val file = buildPdf(snapshot)
+                runOnUiThread { busy = false; render(); openFile(file, "application/pdf") }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false; showBanner("PDF export failed: ${e.message}", true) }
+            }
+        }
+    }
+    private fun openFile(file: File, mime: String) {
+        try {
+            val dir = File(cacheDir, "shared").apply { mkdirs() }
+            val copy = File(dir, file.name); file.copyTo(copy, overwrite = true)
+            val uri = Uri.parse("content://com.bishalaryal.xscanner.share/${copy.name}")
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }, "Open scan"))
+        } catch (e: Exception) { toast("No app can open this file: ${e.message}") }
+    }
     private fun exportImages(png: Boolean) {
+        if (busy) return
         busy = true; busyText = "Exporting images…"; render()
         val snapshot = pages.toList()
         io.execute {
             try {
-                val files = Store.exportImages(this, snapshot, "Xscanner_${Store.stamp()}", png)
+                val files = Store.exportImages(this, snapshot, exportBase(), png, exportQuality)
                 files.forEach { Store.saveToDownloads(this, it, if (png) "image/png" else "image/jpeg") }
                 Store.addHistory(this, Store.HistoryEntry(System.currentTimeMillis(),
                     endpoint?.name ?: "Imported", snapshot.size,
-                    if (png) "PNG" else "JPEG", files.firstOrNull()?.absolutePath ?: ""))
+                    if (png) "PNG" else "JPEG", files.firstOrNull()?.absolutePath ?: "",
+                    exportBase()))
                 runOnUiThread { busy = false; showBanner("${files.size} image(s) saved to Downloads/Xscanner") }
             } catch (e: Throwable) {
                 runOnUiThread { busy = false; showBanner("Export failed: ${e.message}", true) }
@@ -2683,46 +2841,94 @@ class MainActivity : Activity() {
             }); return
         }
         col.addView(divider())
+        val gen = ++editGen
+        val newBitmaps = mutableListOf<Bitmap>()
+        recycleLater(shownBitmaps.toList()); shownBitmaps = newBitmaps
         col.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             hist.forEachIndexed { i, h ->
                 if (i > 0) addView(divider())
                 val f = File(h.file)
+                val displayName = h.name.ifBlank { f.nameWithoutExtension }
                 val row = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(10), 0, dp(10)); minimumHeight = dp(60) }
-                row.addView(TextView(this@MainActivity).apply {
-                    text = h.format; textSize = 10f; setTextColor(MUTED)
-                    gravity = Gravity.CENTER
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    background = glassBg(BG, 1f, 7, BORDER)
-                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(30)) })
+                    setPadding(0, dp(12), 0, dp(12)); minimumHeight = dp(64) }
+                // Thumbnail (async, downsampled) or format badge fallback.
+                val thumb = ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = glassBg(CARD, 1f, 8, BORDER)
+                    contentDescription = "$displayName thumbnail"
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(60))
+                }
+                row.addView(thumb)
+                if (f.exists()) io.execute {
+                    val bmp = Store.historyThumb(h)
+                    if (bmp != null) runOnUiThread {
+                        if (gen == editGen && !isFinishing && !isDestroyed) {
+                            newBitmaps.add(bmp); thumb.setImageBitmap(bmp)
+                        } else if (!bmp.isRecycled) bmp.recycle()
+                    }
+                }
                 val texts = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-                texts.addView(tv("${h.pages} page${if (h.pages == 1) "" else "s"} · ${h.scanner}",
-                    14f, INK, true).apply {
+                texts.addView(tv(displayName, 14.5f, INK, true).apply {
                     setSingleLine(true)
                     ellipsize = android.text.TextUtils.TruncateAt.END })
-                texts.addView(tv(Store.humanTime(h.time) +
-                    if (f.exists()) "" else " · file no longer in app storage",
-                    12.5f, MUTED))
+                texts.addView(tv("${h.format} \u00B7 ${h.pages} page${if (h.pages == 1) "" else "s"}" +
+                    (if (f.exists()) " \u00B7 ${Store.humanSize(f.length())}" else " \u00B7 file missing") +
+                    " \u00B7 ${h.scanner}", 12.5f, MUTED))
+                texts.addView(tv(Store.humanTime(h.time), 12.5f, MUTED))
                 row.addView(texts)
-                if (f.exists()) row.addView(TextView(this@MainActivity).apply {
-                    text = "Share"; textSize = 13.5f; setTextColor(TEAL)
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    gravity = Gravity.CENTER; minHeight = dp(48)
-                    setPadding(dp(12), dp(10), dp(4), dp(10))
-                    setOnClickListener {
-                        shareFile(f, when (h.format) { "PDF" -> "application/pdf"
-                            "PNG" -> "image/png"; else -> "image/jpeg" }) }
-                })
                 addView(row)
+                val mime = when (h.format) { "PDF" -> "application/pdf"
+                    "PNG" -> "image/png"; else -> "image/jpeg" }
+                addView(actionRow(
+                    smallBtn("Share") { if (f.exists()) shareFile(f, mime)
+                        else showBanner("File no longer in app storage.", true) },
+                    smallBtn("Open") { if (f.exists()) openFile(f, mime)
+                        else showBanner("File no longer in app storage.", true) },
+                    smallBtn("Rename") { renameHistoryDialog(h, displayName) },
+                    smallBtn("Delete", destructive = true) {
+                        GlassAlertBuilder()
+                            .setTitle("Delete this export?")
+                            .setMessage("$displayName (${h.format}) will be removed " +
+                                "from history and app storage. Copies you saved " +
+                                "elsewhere stay.")
+                            .setPositiveButton("Delete") { _, _ ->
+                                Store.deleteHistory(this@MainActivity, h); render()
+                                toast("Export deleted") }
+                            .setNegativeButton("Cancel", null).show()
+                    }))
             }
         })
-        col.addView(btn("Clear history", false) { Store.clearHistory(this); render() }
-            .apply { setTextColor(RED) })
+        col.addView(btn("Clear history", false) {
+            GlassAlertBuilder()
+                .setTitle("Clear all history?")
+                .setMessage("All exports in history and app storage will be " +
+                    "deleted. Copies saved elsewhere stay.")
+                .setPositiveButton("Clear") { _, _ ->
+                    Store.clearHistory(this@MainActivity); render() }
+                .setNegativeButton("Cancel", null).show()
+        }.apply { setTextColor(RED) })
+    }
+    private fun renameHistoryDialog(h: Store.HistoryEntry, current: String) {
+        val input = EditText(this).apply {
+            setText(current); setSelection(text.length); textSize = 15f
+            setTextColor(INK); hint = "Document name"
+            background = glassBg(BG, 1f, 12, BORDER)
+            setPadding(dp(14), dp(12), dp(14), dp(12)); minHeight = dp(52)
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
+        GlassAlertBuilder().setTitle("Rename export").setView(wrap)
+            .setPositiveButton("Rename") { _, _ ->
+                val name = Store.safeFileName(input.text.toString(), current)
+                Store.renameHistory(this, h, name); render(); toast("Renamed")
+            }
+            .setNegativeButton("Cancel", null).show()
     }
 
     // ---------- Settings + updater ----------
@@ -2793,7 +2999,13 @@ class MainActivity : Activity() {
         })
         col.addView(eyebrow("Data"))
         col.addView(card().apply {
-            addView(btn("Clear scan history", false) { Store.clearHistory(this@MainActivity); toast("History cleared") })
+            addView(btn("Clear scan history", false) {
+                GlassAlertBuilder().setTitle("Clear all history?")
+                    .setMessage("Exports in history and app storage will be deleted.")
+                    .setPositiveButton("Clear") { _, _ ->
+                        Store.clearHistory(this@MainActivity); toast("History cleared") }
+                    .setNegativeButton("Cancel", null).show()
+            })
             addView(btn("Clear current document", false) {
                 pages.forEach { File(it.file).delete() }; pages.clear(); saveRender(); toast("Document cleared")
             })

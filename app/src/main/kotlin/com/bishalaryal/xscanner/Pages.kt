@@ -259,13 +259,31 @@ object Store {
         return bmp
     }
 
-    fun exportPdf(ctx: Context, pages: List<PageItem>, name: String): File {
+    /** Compression presets: Small / Balanced / High. */
+    fun qualityMaxDim(q: String) = when (q) { "Small" -> 1600; "High" -> 3500; else -> 2500 }
+    fun qualityJpeg(q: String) = when (q) { "Small" -> 70; "High" -> 95; else -> 85 }
+    /** Rough pre-export estimate from source page files. */
+    fun estimateBytes(pages: List<PageItem>, quality: String): Long {
+        val src = pages.sumOf { File(it.file).length() }
+        val factor = when (quality) { "Small" -> 0.35; "High" -> 1.1; else -> 0.65 }
+        return (src * factor).toLong() + 20_000L
+    }
+    fun humanSize(bytes: Long): String = when {
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+        else -> String.format(Locale.US, "%.1f MB", bytes / 1048576.0)
+    }
+    fun exportPdf(ctx: Context, pages: List<PageItem>, name: String,
+                  quality: String = "Balanced",
+                  pageWidth300: Int = 2480, pageHeight300: Int = 3508): File {
         val doc = PdfDocument()
         pages.forEachIndexed { i, p ->
-            val bmp = renderPage(p, 3500) ?: return@forEachIndexed
-            val landscape = bmp.width > bmp.height
-            val pw = if (landscape) 842 else 595
-            val ph = if (landscape) 595 else 842
+            val bmp = renderPage(p, qualityMaxDim(quality)) ?: return@forEachIndexed
+            // PDF page size follows the scan size (1/300" -> points),
+            // swapped when the page image is landscape.
+            var pw = (pageWidth300 * 72 / 300).coerceIn(72, 2000)
+            var ph = (pageHeight300 * 72 / 300).coerceIn(72, 2000)
+            if (bmp.width > bmp.height && pw < ph) { val t = pw; pw = ph; ph = t }
             val page = doc.startPage(PdfDocument.PageInfo.Builder(pw, ph, i + 1).create())
             page.canvas.drawColor(Color.WHITE)
             val scale = min(pw.toFloat() / bmp.width, ph.toFloat() / bmp.height) * p.scale
@@ -281,13 +299,15 @@ object Store {
         return out
     }
 
-    fun exportImages(ctx: Context, pages: List<PageItem>, base: String, png: Boolean): List<File> {
+    fun exportImages(ctx: Context, pages: List<PageItem>, base: String, png: Boolean,
+                     quality: String = "Balanced"): List<File> {
         val files = mutableListOf<File>()
         pages.forEachIndexed { i, p ->
-            val bmp = renderPage(p, 4500) ?: return@forEachIndexed
+            val bmp = renderPage(p, qualityMaxDim(quality) + 500) ?: return@forEachIndexed
             val out = File(exportDir(ctx), "${base}_page${i + 1}.${if (png) "png" else "jpg"}")
             FileOutputStream(out).use {
-                bmp.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 92, it)
+                bmp.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG,
+                    qualityJpeg(quality), it)
             }
             bmp.recycle(); files.add(out)
         }
@@ -316,17 +336,47 @@ object Store {
 
     // ---- history ----
     data class HistoryEntry(val time: Long, val scanner: String, val pages: Int,
-                            val format: String, val file: String)
-    fun addHistory(ctx: Context, e: HistoryEntry) {
-        val list = loadHistory(ctx).toMutableList(); list.add(0, e)
+                            val format: String, val file: String, val name: String = "")
+    fun saveHistory(ctx: Context, list: List<HistoryEntry>) {
         val arr = JSONArray()
         list.take(100).forEach {
             arr.put(JSONObject().apply {
                 put("time", it.time); put("scanner", it.scanner); put("pages", it.pages)
-                put("format", it.format); put("file", it.file)
+                put("format", it.format); put("file", it.file); put("name", it.name)
             })
         }
         atomicWrite(File(ctx.filesDir, "history.json"), arr.toString())
+    }
+    fun addHistory(ctx: Context, e: HistoryEntry) {
+        val list = loadHistory(ctx).toMutableList(); list.add(0, e)
+        saveHistory(ctx, list)
+    }
+    fun renameHistory(ctx: Context, entry: HistoryEntry, newName: String) {
+        saveHistory(ctx, loadHistory(ctx).map {
+            if (it.time == entry.time && it.file == entry.file)
+                it.copy(name = newName) else it })
+    }
+    fun deleteHistory(ctx: Context, entry: HistoryEntry) {
+        saveHistory(ctx, loadHistory(ctx).filterNot {
+            it.time == entry.time && it.file == entry.file })
+        val f = File(entry.file)
+        // Only delete files inside our own export dir.
+        if (f.parentFile?.absolutePath == exportDir(ctx).absolutePath) f.delete()
+    }
+    /** Small thumbnail bitmap for a history file (PDF page 1 or image). */
+    fun historyThumb(entry: HistoryEntry, maxDim: Int = 240): Bitmap? {
+        val f = File(entry.file); if (!f.exists()) return null
+        return try {
+            if (entry.format == "PDF") renderPdfFirstPage(f)
+            else {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(f.absolutePath, opts)
+                var sample = 1
+                while (max(opts.outWidth, opts.outHeight) / (sample * 2) >= maxDim) sample *= 2
+                BitmapFactory.decodeFile(f.absolutePath,
+                    BitmapFactory.Options().apply { inSampleSize = sample })
+            }
+        } catch (_: Throwable) { null }
     }
     fun loadHistory(ctx: Context): List<HistoryEntry> {
         val f = File(ctx.filesDir, "history.json"); if (!f.exists()) return emptyList()
@@ -335,12 +385,25 @@ object Store {
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 out.add(HistoryEntry(o.optLong("time"), o.optString("scanner"),
-                    o.optInt("pages"), o.optString("format"), o.optString("file")))
+                    o.optInt("pages"), o.optString("format"), o.optString("file"),
+                    o.optString("name")))
             }
             out
         } catch (_: Exception) { emptyList() }
     }
-    fun clearHistory(ctx: Context) { File(ctx.filesDir, "history.json").delete() }
+    fun clearHistory(ctx: Context) {
+        loadHistory(ctx).forEach { e ->
+            val f = File(e.file)
+            if (f.parentFile?.absolutePath == exportDir(ctx).absolutePath) f.delete()
+        }
+        File(ctx.filesDir, "history.json").delete()
+    }
+    /** Safe editable filename: strip path/illegal chars, keep it short. */
+    fun safeFileName(raw: String, fallback: String): String {
+        val clean = raw.trim().replace(Regex("[\\/:*?\"<>|]"), "_")
+            .replace(Regex("\\s+"), " ").trim('.', ' ')
+        return (if (clean.isBlank()) fallback else clean).take(80)
+    }
     fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
     fun humanTime(t: Long): String = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.US).format(Date(t))
 }
