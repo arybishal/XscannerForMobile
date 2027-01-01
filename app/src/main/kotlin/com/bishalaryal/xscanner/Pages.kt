@@ -53,9 +53,35 @@ object Store {
     fun sessionDir(ctx: Context): File = File(ctx.filesDir, "session").apply { mkdirs() }
     fun exportDir(ctx: Context): File = File(ctx.filesDir, "exports").apply { mkdirs() }
 
+    /** Atomic write: tmp file + fsync + rename, so a crash/power loss
+     *  mid-write can never corrupt the previous good draft. */
+    fun atomicWrite(file: File, text: String) {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(text.toByteArray(Charsets.UTF_8)); out.flush(); out.fd.sync()
+        }
+        if (!tmp.renameTo(file)) { file.writeText(text); tmp.delete() }
+    }
     fun saveSession(ctx: Context, pages: List<PageItem>) {
         val arr = JSONArray(); pages.forEach { arr.put(it.toJson()) }
-        File(ctx.filesDir, "session.json").writeText(arr.toString())
+        atomicWrite(File(ctx.filesDir, "session.json"), arr.toString())
+    }
+    /** Hygiene: stale temp/share copies and unreferenced old exports.
+     *  Never touches current draft pages or history-referenced files. */
+    fun cleanupTemp(ctx: Context) {
+        try {
+            val now = System.currentTimeMillis()
+            sessionDir(ctx).listFiles()?.forEach {
+                if (it.name.startsWith("tmp_") || it.name.endsWith(".tmp")) it.delete() }
+            File(ctx.cacheDir, "shared").listFiles()?.forEach {
+                if (now - it.lastModified() > 24L * 3600 * 1000) it.delete() }
+            val keep = loadHistory(ctx).map { File(it.file).name }.toSet()
+            exportDir(ctx).listFiles()?.forEach {
+                if (it.name !in keep && now - it.lastModified() > 7L * 24 * 3600 * 1000)
+                    it.delete() }
+            listOf("session.json.tmp", "history.json.tmp").forEach {
+                File(ctx.filesDir, it).delete() }
+        } catch (_: Throwable) { /* cleanup must never block launch */ }
     }
     fun loadSession(ctx: Context): MutableList<PageItem> {
         val f = File(ctx.filesDir, "session.json")
@@ -76,16 +102,23 @@ object Store {
         val outFile: File
         if ("pdf" in ct) {
             // Render first PDF page to JPEG so it can be edited like other pages.
-            val tmp = File(sessionDir(ctx), "tmp_$id.pdf"); tmp.writeBytes(bytes)
-            val bmp = renderPdfFirstPage(tmp)
-            tmp.delete()
-            outFile = File(sessionDir(ctx), "page_$id.jpg")
-            FileOutputStream(outFile).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
-            bmp.recycle()
+            val tmp = File(sessionDir(ctx), "tmp_$id.pdf")
+            try {
+                tmp.writeBytes(bytes)
+                val bmp = renderPdfFirstPage(tmp)
+                outFile = File(sessionDir(ctx), "page_$id.jpg")
+                val part = File(sessionDir(ctx), "page_$id.jpg.tmp")
+                FileOutputStream(part).use {
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 92, it); it.fd.sync() }
+                bmp.recycle()
+                if (!part.renameTo(outFile)) { part.copyTo(outFile, true); part.delete() }
+            } finally { tmp.delete() }
         } else {
             val ext = if ("png" in ct) "png" else "jpg"
             outFile = File(sessionDir(ctx), "page_$id.$ext")
-            outFile.writeBytes(bytes)
+            val part = File(sessionDir(ctx), "page_$id.$ext.tmp")
+            FileOutputStream(part).use { it.write(bytes); it.flush(); it.fd.sync() }
+            if (!part.renameTo(outFile)) { part.copyTo(outFile, true); part.delete() }
         }
         return PageItem(id, outFile.absolutePath)
     }
@@ -293,7 +326,7 @@ object Store {
                 put("format", it.format); put("file", it.file)
             })
         }
-        File(ctx.filesDir, "history.json").writeText(arr.toString())
+        atomicWrite(File(ctx.filesDir, "history.json"), arr.toString())
     }
     fun loadHistory(ctx: Context): List<HistoryEntry> {
         val f = File(ctx.filesDir, "history.json"); if (!f.exists()) return emptyList()

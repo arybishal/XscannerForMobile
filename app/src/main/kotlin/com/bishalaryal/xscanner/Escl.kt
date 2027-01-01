@@ -5,6 +5,7 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.net.ConnectException
+import java.net.SocketException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
@@ -48,7 +49,8 @@ data class Caps(
     var maxWidth300: Int = 0,   // 1/300 inch units, as eSCL reports
     var maxHeight300: Int = 0,
     var version: String = "2.0",
-    var rawXml: String = ""
+    var rawXml: String = "",
+    var fallback: Boolean = false  // true if options were assumed, not reported
 ) {
     fun sources(): List<String> {
         val s = mutableListOf<String>()
@@ -88,6 +90,13 @@ data class ScannerStatusInfo(
         val all = (state + " " + adfState + " " + reasons.joinToString(" ")).lowercase()
         return when {
             "jam" in all -> "Paper jam on the scanner. Clear the jam, then try again."
+            "coveropen" in all || "cover open" in all || "dooropen" in all || "lidopen" in all ->
+                "Scanner cover/door is open. Close it, then try again."
+            "warm" in all -> "Scanner is warming up. Wait a moment, then try again."
+            "sleep" in all || "powersave" in all || "standby" in all ->
+                "Scanner is asleep. Wake it from its panel, then try again."
+            "mismatch" in all || "papersize" in all ->
+                "Paper size mismatch on the scanner. Check the loaded paper, then try again."
             "empty" in all || "nopaper" in all || "paperempty" in all ->
                 "No paper in the feeder. Load paper in the ADF, or choose Flatbed."
             "processing" in all || "busy" in all || "inuse" in all ->
@@ -121,6 +130,12 @@ object Diag {
 
 object Escl {
     @Volatile var cancelRequested = false
+    @Volatile private var activeConn: HttpURLConnection? = null
+    /** Immediate cancel: flag + disconnect the blocked socket read. */
+    fun cancel() {
+        cancelRequested = true
+        try { activeConn?.disconnect() } catch (_: Exception) {}
+    }
 
     /** True for loopback / private / link-local / mDNS-style LAN hosts. */
     fun isLocalHost(host: String): Boolean {
@@ -160,7 +175,9 @@ object Escl {
         val u = try { URL(URL(ep.base() + "/"), location) } catch (_: Exception) { return null }
         if (u.protocol != "http" && u.protocol != "https") return null
         if (ep.scheme == "https" && u.protocol == "http") return null
-        if (!u.host.equals(ep.host, true) && !isLocalHost(u.host)) return null
+        // Strictly same host: a job/redirect must never move scan data
+        // to a different device, even another LAN address.
+        if (!u.host.equals(ep.host, true)) return null
         if (u.userInfo != null) return null
         return u.toString()
     }
@@ -171,6 +188,8 @@ object Escl {
         // devices speak plain http). Never send scan data to a public
         // http host, and never trust a self-signed cert off-LAN.
         val u = URL(urlStr)
+        if (!u.host.equals(ep.host, true))
+            throw EsclException("For safety, Xscanner only talks to the scanner you selected (${ep.host}).")
         if (u.protocol == "http" && !isLocalHost(u.host))
             throw EsclException("For safety, plain http is only allowed to a scanner on your own Wi-Fi/LAN. Use https for ${u.host}.")
         if (ep.allowSelfSigned && !isLocalHost(u.host))
@@ -186,13 +205,16 @@ object Escl {
             })
             val ctx = SSLContext.getInstance("TLS"); ctx.init(null, tm, SecureRandom())
             conn.sslSocketFactory = ctx.socketFactory
-            conn.hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+            // Scoped to the selected scanner host only, never global.
+            conn.hostnameVerifier = javax.net.ssl.HostnameVerifier { host, _ ->
+                host.equals(ep.host, true) && isLocalHost(host) }
         }
         conn.requestMethod = method
         conn.connectTimeout = connectTimeoutMs
         conn.readTimeout = readTimeoutMs
         conn.setRequestProperty("Accept", "text/xml, application/xml, image/jpeg, image/png, application/pdf")
-        conn.instanceFollowRedirects = false  // redirects validated manually (LAN only, no downgrade)
+        conn.instanceFollowRedirects = false  // redirects validated manually (same host, no downgrade)
+        activeConn = conn
         return conn
     }
 
@@ -203,6 +225,8 @@ object Escl {
             "Scanner at ${ep.host}:${ep.port} did not answer (timeout). It may be offline, asleep, on another network, or the IP/port is wrong.")
         is SSLException -> EsclException(
             "TLS error talking to ${ep.host}:${ep.port}. This endpoint's certificate is not accepted; use the https 443 endpoint or enable self-signed in Settings setup.")
+        is SocketException -> EsclException(
+            "Connection to ${ep.host} was lost. Check Wi-Fi is on, phone and scanner are on the same network (not guest Wi-Fi), and any VPN is off, then retry.")
         is ConnectException -> EsclException(
             "Connection refused by ${ep.host}:${ep.port}. Check the port and that scanning (eSCL/AirScan) is enabled on the device.")
         is EsclException -> e
@@ -212,7 +236,9 @@ object Escl {
     private fun httpError(code: Int, what: String): EsclException = when (code) {
         401, 403 -> EsclException("$what: scanner asks for authentication (HTTP $code). This version cannot sign in to the scanner; check device security settings.")
         404 -> EsclException("$what: not found (HTTP 404). The eSCL path may be different on this model — try the custom path field.")
-        409, 503 -> EsclException("$what: scanner is busy (HTTP $code). Wait and try again.")
+        409 -> EsclException("$what: scanner refused the request (HTTP 409) — the settings were not accepted, or the feeder/cover is not ready. Check paper in the feeder, close the cover, and try simpler settings (A4, 300 DPI, Color).")
+        503 -> EsclException("$what: scanner is busy (HTTP 503). Wait a moment and try again.")
+        423 -> EsclException("$what: scanner is locked by another job (HTTP 423). Wait and try again.")
         else -> EsclException("$what failed (HTTP $code).")
     }
 
@@ -269,8 +295,11 @@ object Escl {
                 "MaxHeight" -> text.toIntOrNull()?.let { if (it > caps.maxHeight300) caps.maxHeight300 = it }
             }
         }
-        if (caps.colorModes.isEmpty()) caps.colorModes.add("RGB24")
-        if (caps.resolutions.isEmpty()) caps.resolutions.addAll(listOf(150, 200, 300, 600))
+        if (caps.colorModes.isEmpty()) { caps.colorModes.add("RGB24"); caps.fallback = true }
+        if (caps.resolutions.isEmpty()) {
+            caps.resolutions.addAll(listOf(150, 200, 300, 600)); caps.fallback = true }
+        if (!caps.hasPlaten && !caps.hasAdf) caps.fallback = true
+        if (caps.formats.isEmpty()) caps.fallback = true
         caps.resolutions.sort(); caps.platenResolutions.sort(); caps.adfResolutions.sort()
         return caps
     }
@@ -290,6 +319,12 @@ object Escl {
     }
 
     private fun parse(xml: String, onTag: (String, String) -> Unit) {
+        // Scanner XML is untrusted: no DOCTYPE/entities, bounded size/tags.
+        if (xml.length > 2 * 1024 * 1024)
+            throw EsclException("Scanner reply was unexpectedly large and was stopped for safety.")
+        if (xml.contains("<!DOCTYPE", true) || xml.contains("<!ENTITY", true))
+            throw EsclException("Scanner sent unsafe XML and was stopped for safety.")
+        var tagCount = 0
         val parser = Xml.newPullParser()
         parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
         try { parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false) }
@@ -300,6 +335,8 @@ object Escl {
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
                 XmlPullParser.START_TAG -> {
+                    if (++tagCount > 20000)
+                        throw EsclException("Scanner reply was unexpectedly complex and was stopped for safety.")
                     current = parser.name ?: ""
                     onTag(current, "")   // presence tags (Platen/Adf/…)
                 }
@@ -431,17 +468,36 @@ object Escl {
         val jobUrl: String
         try {
             var result: JobResult? = null
-            for (variant in 0..5) {
+            var busyRetries = 0
+            outer@ for (variant in 0..5) {
                 if (variant > 0) onProgress("Scanner rejected settings, trying variant $variant…")
-                result = postJob(ep, scanSettingsXml(choice, caps, variant), variant)
-                if (result.code in 200..299) break
-                if (result.code != 400) break // busy/auth/etc: variants won't help
+                while (true) {
+                    if (cancelRequested) throw EsclException("Scan cancelled.")
+                    result = postJob(ep, scanSettingsXml(choice, caps, variant), variant)
+                    // 503 = busy: bounded retry with backoff, same settings.
+                    if (result.code == 503 && busyRetries < 3) {
+                        busyRetries++
+                        onProgress("Scanner is busy, retrying ($busyRetries/3)…")
+                        Thread.sleep(1000L * (1 shl (busyRetries - 1)) * 2)
+                        continue
+                    }
+                    break
+                }
+                if (result!!.code in 200..299) break@outer
+                if (result.code != 400) break@outer // busy/409/auth: variants won't help
             }
             val r = result!!
-            if (r.code !in 200..299) throw EsclException(
-                "Start scan failed (HTTP ${r.code}) after trying 6 setting variants. " +
-                "Scanner said: ${r.body.ifBlank { "(no detail)" }} " +
-                "Open Settings > Scanner diagnostic and share the log.")
+            if (r.code !in 200..299) throw when (r.code) {
+                409 -> EsclException("Scanner refused the scan (HTTP 409): settings not accepted, " +
+                    "or feeder/cover not ready. Check paper in the feeder, close the cover, " +
+                    "or try A4 · 300 DPI · Color. Scanner said: ${r.body.ifBlank { "(no detail)" }}")
+                503 -> EsclException("Scanner is busy (HTTP 503) even after retries. " +
+                    "Wait for the other job to finish, then tap Retry scan.")
+                else -> EsclException(
+                    "Start scan failed (HTTP ${r.code}). " +
+                    "Scanner said: ${r.body.ifBlank { "(no detail)" }} " +
+                    "Open Settings > Scanner diagnostic and share the log.")
+            }
             val location = r.loc ?: throw EsclException(
                 "Scanner accepted the job but gave no job address. Share Settings > Scanner diagnostic log.")
             jobUrl = safeTarget(ep, location)
@@ -450,6 +506,7 @@ object Escl {
         } catch (e: Exception) { Diag.add("Scan error: ${e.message}"); throw friendly(e, ep) }
 
         var pages = 0
+        var busyWaits = 0
         val deadline = System.currentTimeMillis() + 10 * 60 * 1000
         try {
             while (!cancelRequested && System.currentTimeMillis() < deadline) {
@@ -474,13 +531,21 @@ object Escl {
                         if (choice.source == "Flatbed") break
                     }
                     code == 404 -> break               // no more pages: job complete
-                    code == 503 || code == 409 -> Thread.sleep(1500)  // busy, retry
+                    code == 503 || code == 409 -> {
+                        // Busy/preparing: bounded backoff, then plain error.
+                        if (++busyWaits > 40) throw httpError(code, "Download page")
+                        onProgress("Scanner is preparing the page…")
+                        Thread.sleep(minOf(1500L * busyWaits, 5000L))
+                    }
                     else -> throw httpError(code, "Download page")
                 }
             }
         } catch (e: Exception) {
-            if (pages == 0) throw friendly(e, ep)
+            if (cancelRequested) { /* fall through to cancelled below */ }
+            else if (pages == 0) throw friendly(e, ep)
+            else Diag.add("Scan ended after $pages page(s): ${e.message}")
         } finally {
+            activeConn = null
             try { open(ep, jobUrl, "DELETE").responseCode } catch (_: Exception) {}
         }
         if (cancelRequested) throw EsclException("Scan cancelled.")

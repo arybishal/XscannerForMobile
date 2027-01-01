@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.bishalaryal.xscanner">
 <uses-permission android:name="android.permission.INTERNET"/>
-<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
 <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
 <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
 <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
 <application android:label="Xscanner" android:icon="@mipmap/ic_launcher" android:theme="@style/AppTheme"
-  android:allowBackup="false" android:fullBackupContent="false"
+  android:allowBackup="false" android:fullBackupContent="@xml/backup_rules"
+  android:dataExtractionRules="@xml/data_extraction_rules"
   android:usesCleartextTraffic="true">
 <activity android:name=".MainActivity" android:exported="true"
   android:configChanges="orientation|screenSize|keyboardHidden">

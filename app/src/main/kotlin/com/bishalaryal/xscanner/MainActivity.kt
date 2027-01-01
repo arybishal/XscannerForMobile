@@ -163,6 +163,7 @@ class MainActivity : Activity() {
         // Launch audit: corrupt session/prefs must never stop the app
         // opening — fall back to empty/defaults and still render Home.
         pages = try { Store.loadSession(this) } catch (_: Throwable) { mutableListOf() }
+        io.execute { Store.cleanupTemp(this) }
         try { loadSaved() } catch (_: Throwable) { /* defaults stand */ }
         render()
         try { endpoint?.let { connect(it, silent = true) } } catch (_: Throwable) {}
@@ -768,7 +769,7 @@ class MainActivity : Activity() {
             })
             addView(tv(busyText, 14f, MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) })
             if (scanning) addView(btn("Cancel scan", false) {
-                Escl.cancelRequested = true; busyText = "Cancelling…"; render()
+                Escl.cancel(); busyText = "Cancelling…"; render()
             })
         })
         if (screen != Screen.EDIT && shownBitmaps.isNotEmpty()) {
