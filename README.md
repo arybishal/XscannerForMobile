@@ -90,3 +90,27 @@ Build: `python3 build.py` (manual aapt2/kotlinc/d8 pipeline; signing key in
 - Nothing removed; scan/editor logic files byte-identical to v0.2.5,
   editor image untinted, one-step Back, updater unchanged.
 - Static-verified only; phone test pending against the mockup.
+
+## v0.3.0 — Core P0/P1 (GitHub only, Play later)
+Per the 1 Jan 2027 audit; Play items (targetSdk 36, AAB, Data safety,
+updater removal), OCR SDK and Nepali UI deliberately deferred.
+- Reliability/security: 503 retry with backoff, distinct 409 message,
+  immediate Cancel (socket disconnect + DELETE job), atomic draft
+  autosave, same-host job Location validation, cleartext/self-signed
+  scoped to the selected LAN scanner only, XML DOCTYPE/size hardening,
+  temp/export cleanup, scans excluded from Android backup, unused
+  ACCESS_NETWORK_STATE permission removed.
+- Export/library: save PDF/JPEG to a chosen folder (SAF), print PDF,
+  open-with, editable filename (date default), Small/Balanced/High
+  compression with estimated size, PDF page size follows scan size,
+  history thumbnail/date/page count/size, rename, per-item delete.
+- Discovery/UX: none-found troubleshooting + Retry, status reasons
+  (jam/cover/empty/busy/asleep), capabilities-fallback honesty,
+  TalkBack labels/selected states, in-app Help & troubleshooting.
+  v0.2.6 clean professional UI unchanged.
+- Quick P1: ID-card page size, Document/Photo/ID card/Receipt/Custom
+  presets (last settings remembered), rescan one page in place,
+  saved-scanner IP-change re-match by serial/name.
+- Tests: `tests/run_tests.sh` mock eSCL transport suite, 21 checks
+  passing. Real-scanner proof remains HP M283fdw only; v0.3.0 phone
+  test pending.

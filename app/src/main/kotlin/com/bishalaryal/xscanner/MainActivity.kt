@@ -44,7 +44,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.2.6"; const val REQ_IMPORT = 41
+    companion object { const val VERSION = "0.3.0"; const val REQ_IMPORT = 41
         const val REQ_SAF_PDF = 42; const val REQ_SAF_IMAGES = 43 }
 
     // design tokens: solid flat, no gradients
