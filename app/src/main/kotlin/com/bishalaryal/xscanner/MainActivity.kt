@@ -121,6 +121,7 @@ class MainActivity : Activity() {
     // discovery
     private val discovered = mutableListOf<ScannerEndpoint>()
     private var discovering = false
+    private var discoveryRan = false  // a search finished at least once
     private var nsd: NsdManager? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val discoveryListeners = mutableListOf<NsdManager.DiscoveryListener>()
@@ -340,6 +341,8 @@ class MainActivity : Activity() {
                 background = if (sel) glassBg(BG, 1f, 9, BORDER)
                     else glassBg(Color.TRANSPARENT, 0f, 9, lens = false)
                 minHeight = dp(48); setPadding(dp(8), dp(10), dp(8), dp(10))
+                isSelected = sel
+                contentDescription = opt + if (sel) ", selected" else ""
                 layoutParams = LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener { pressAnim(this); onPick(opt) }
@@ -512,6 +515,8 @@ class MainActivity : Activity() {
                 background = if (sel) glassBg(INK, 1f, 999)
                     else glassBg(BG, 1f, 999, BORDER)
                 setPadding(dp(14), dp(8), dp(14), dp(8)); minHeight = dp(48)
+                isSelected = sel
+                contentDescription = opt + if (sel) ", selected" else ""
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = dp(8); bottomMargin = dp(8) }
@@ -639,7 +644,10 @@ class MainActivity : Activity() {
         texts.addView(tv(label, 14.5f, INK))
         if (sub.isNotEmpty()) texts.addView(tv(sub, 12.5f, MUTED)
             .apply { setPadding(0, dp(2), 0, 0) })
-        row.addView(texts); row.addView(GlassSwitchView(value, onChange)); return row
+        row.addView(texts)
+        row.addView(GlassSwitchView(value, onChange).apply {
+            contentDescription = label + if (value) ", on" else ", off" })
+        return row
     }
     private fun header(): View {
         // Approved mockup brand row: small bold wordmark, muted suffix,
@@ -1209,7 +1217,8 @@ class MainActivity : Activity() {
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-                contentDescription = label
+                contentDescription = label + if (sel) ", selected tab" else ", tab"
+                isSelected = sel; minimumHeight = dp(56)
                 setOnClickListener { pressAnim(this); screen = scr; render() }
             }
             // Swipe across the nav: indicator follows the finger, release
@@ -1647,6 +1656,13 @@ class MainActivity : Activity() {
             }
         })
         if (ep == null || cp == null) return
+        if (cp.fallback) col.addView(tv(
+            "This scanner did not report all its capabilities, so common " +
+            "options are shown. An unsupported choice may be rejected by " +
+            "the scanner — try A4, 300 DPI, Color if a scan fails.",
+            13f, AMBER).apply { setPadding(0, dp(10), 0, 0) })
+        status?.problem()?.let { col.addView(tv(it, 13.5f, AMBER)
+            .apply { setPadding(0, dp(10), 0, 0) }) }
         col.addView(eyebrow("Scan from"))
         col.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1817,8 +1833,22 @@ class MainActivity : Activity() {
             addView(bodyText("Searching this Wi-Fi for eSCL scanners. One entry per device " +
                 "(best connection kept).").apply { setPadding(0, dp(4), 0, 0) })
             if (discovering) addView(btn("Stop searching", false) { stopDiscovery(); render() })
-            else addView(btn("Search Wi-Fi") { startDiscovery() })
-            if (discovered.isEmpty() && !discovering)
+            else addView(btn(if (discoveryRan && discovered.isEmpty())
+                "Retry search" else "Search Wi-Fi") { startDiscovery() })
+            if (discovered.isEmpty() && !discovering && discoveryRan) {
+                addView(tv("No scanners found.", 14f, INK, true)
+                    .apply { setPadding(0, dp(12), 0, 0) })
+                addView(bodyText(
+                    "• Phone and scanner must be on the same Wi-Fi network.\n" +
+                    "• Guest Wi-Fi and AP/client isolation block discovery — " +
+                    "use your main network.\n" +
+                    "• Turn off any VPN on the phone while scanning.\n" +
+                    "• Wake the scanner from sleep and check scanning " +
+                    "(eSCL/AirScan) is enabled.\n" +
+                    "• Still nothing? Use Manual connection with the " +
+                    "printer IP from its panel or your router list.")
+                    .apply { setPadding(0, dp(6), 0, 0) })
+            } else if (discovered.isEmpty() && !discovering)
                 addView(tv("No scanners found yet.", 13f, MUTED).apply { setPadding(0, dp(8), 0, 0) })
             discovered.forEach { ep ->
                 val row = LinearLayout(this@MainActivity).apply {
@@ -2228,7 +2258,8 @@ class MainActivity : Activity() {
             catch (_: Exception) {}
         }
         // auto-stop after 30s
-        Thread { Thread.sleep(30000); runOnUiThread { if (discovering) { stopDiscovery(); render() } } }.start()
+        Thread { Thread.sleep(30000); runOnUiThread {
+            if (discovering) { stopDiscovery(); discoveryRan = true; render() } } }.start()
     }
     private fun resolveNext(schemeHint: String) {
         synchronized(resolveQueue) { if (resolving || resolveQueue.isEmpty()) return; resolving = true }
@@ -2267,6 +2298,7 @@ class MainActivity : Activity() {
         })
     }
     private fun stopDiscovery() {
+        if (discovering) discoveryRan = true
         discovering = false
         discoveryListeners.forEach { try { nsd?.stopServiceDiscovery(it) } catch (_: Exception) {} }
         discoveryListeners.clear()
@@ -2982,6 +3014,13 @@ class MainActivity : Activity() {
             addView(btn("Check for update") { checkUpdate(manual = true) })
         })
         col.addView(card().apply {
+            addView(cardTitle("Help & troubleshooting"))
+            addView(bodyText("Scanner not found, ADF empty, jam, busy, or " +
+                "connection errors — plain steps for each.")
+                .apply { setPadding(0, dp(4), 0, 0) })
+            addView(btn("Open help", false) { showHelp() })
+        })
+        col.addView(card().apply {
             addView(cardTitle("Scanner support — honest limits"))
             addView(bodyText("• Works with network scanners that expose eSCL / AirScan / Mopria Scan.\n" +
                 "• Support depends on model and firmware; no brand is universally guaranteed.\n" +
@@ -3031,6 +3070,37 @@ class MainActivity : Activity() {
             })
             addView(btn("Clear diagnostic log", false) { Diag.clear(); toast("Diagnostic log cleared") })
         })
+    }
+    private fun showHelp() {
+        val text = "SCANNER NOT FOUND\n" +
+            "• Same Wi-Fi for phone and scanner (not guest Wi-Fi).\n" +
+            "• AP/client isolation on the router blocks discovery.\n" +
+            "• Turn off VPN on the phone.\n" +
+            "• Wake the scanner; enable eSCL/AirScan in its settings.\n" +
+            "• Or use Manual connection with the printer IP.\n\n" +
+            "ADF EMPTY / PAPER JAM / COVER OPEN\n" +
+            "Load paper in the feeder, clear any jam, close the cover, " +
+            "then tap Retry. Flatbed glass scans one page at a time.\n\n" +
+            "SCANNER BUSY\n" +
+            "Another job is running. Xscanner retries automatically a " +
+            "few times; if it stays busy, wait and tap Retry scan.\n\n" +
+            "SETTINGS REFUSED (HTTP 409)\n" +
+            "The scanner does not accept that combination. Try A4, " +
+            "300 DPI, Color, JPEG.\n\n" +
+            "CONNECTION LOST / TIMEOUT\n" +
+            "The IP may have changed after a router restart. Search " +
+            "Wi-Fi again — saved scanners are re-matched by name.\n\n" +
+            "STILL STUCK?\n" +
+            "Settings > Scanner diagnostic: copy or share the log. " +
+            "It may contain your scanner IP and serial number."
+        val scroll = ScrollView(this).apply {
+            addView(tv(text, 14f, INK).apply {
+                setPadding(dp(20), dp(8), dp(20), dp(8)) })
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(420))
+        }
+        GlassAlertBuilder().setTitle("Help & troubleshooting").setView(scroll)
+            .setPositiveButton("Done", null).show()
     }
     private fun checkUpdate(manual: Boolean) {
         lastUpdateCheckAt = System.currentTimeMillis()

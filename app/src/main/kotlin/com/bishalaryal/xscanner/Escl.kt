@@ -80,10 +80,27 @@ data class ScannerStatusInfo(
     val reasons: MutableList<String> = mutableListOf()
 ) {
     fun human(): String {
+        fun pretty(s: String): String {
+            val low = s.lowercase()
+            return when {
+                "coveropen" in low || "dooropen" in low -> "Cover open"
+                "jam" in low -> "Paper jam"
+                "empty" in low || "nopaper" in low -> "ADF empty"
+                "loaded" in low -> "ADF loaded"
+                "processing" in low || "busy" in low || "inuse" in low -> "Busy"
+                "idle" in low -> "Idle"
+                "sleep" in low || "standby" in low -> "Asleep"
+                "warm" in low -> "Warming up"
+                "stopped" in low -> "Stopped"
+                "error" in low -> "Error"
+                else -> s.replace("ScannerAdf", "ADF ")
+                    .replace(Regex("(?<=[a-z])(?=[A-Z])"), " ")
+            }
+        }
         val parts = mutableListOf<String>()
-        if (state.isNotEmpty()) parts.add(state)
-        if (adfState.isNotEmpty()) parts.add(adfState.replace("ScannerAdf", "ADF "))
-        if (reasons.isNotEmpty()) parts.add(reasons.joinToString(", "))
+        if (state.isNotEmpty()) parts.add(pretty(state))
+        if (adfState.isNotEmpty()) parts.add(pretty(adfState))
+        reasons.forEach { val r = pretty(it); if (r !in parts) parts.add(r) }
         return if (parts.isEmpty()) "Status unknown" else parts.joinToString(" · ")
     }
     fun problem(): String? {
