@@ -83,7 +83,8 @@ class MainActivity : Activity() {
     // auto online/offline check and last-seen time.
     private data class SavedScanner(
         var ep: ScannerEndpoint, var lastUsed: Long = 0L, var lastSeen: Long = 0L,
-        var online: Boolean? = null, var statusText: String = "")
+        var online: Boolean? = null, var statusText: String = "",
+        var serial: String = "")
     private val savedScanners = mutableListOf<SavedScanner>()
     private val checkingSaved = mutableSetOf<String>()
     private var lastSavedCheckAt = 0L
@@ -131,6 +132,7 @@ class MainActivity : Activity() {
     private var pages = mutableListOf<PageItem>()
     private var exportName = ""        // editable, date default set on Pages
     private var exportQuality = "Balanced"  // Small | Balanced | High
+    private var presetName = "Custom"
     private var selected = 0
     // Pages bitmap lifecycle: decode off the UI thread, recycle the previous
     // screen's bitmaps after the new tree is shown. Without this every
@@ -1329,7 +1331,7 @@ class MainActivity : Activity() {
                 .put("selfSigned", sv.ep.allowSelfSigned)
                 .put("lastUsed", sv.lastUsed).put("lastSeen", sv.lastSeen)
                 .put("online", sv.online ?: JSONObject.NULL)
-                .put("statusText", sv.statusText))
+                .put("statusText", sv.statusText).put("serial", sv.serial))
         }
         e.putString("savedScanners", arr.toString())
         e.putString("theme", themeMode)
@@ -1338,6 +1340,7 @@ class MainActivity : Activity() {
         e.putBoolean("hasChoice", choiceSaved)
         e.putString("source", choice.source).putInt("dpi", choice.dpi)
             .putString("color", choice.colorMode).putString("format", choice.format)
+        e.putString("preset", presetName)
             .putString("page", choice.pageName).putInt("w", choice.width300)
             .putInt("h", choice.height300).putBoolean("duplex", choice.duplex).apply()
     }
@@ -1360,7 +1363,7 @@ class MainActivity : Activity() {
                         o.optString("path", "/eSCL"), o.optBoolean("selfSigned", false)),
                     o.optLong("lastUsed"), o.optLong("lastSeen"),
                     if (o.isNull("online")) null else o.optBoolean("online"),
-                    o.optString("statusText")))
+                    o.optString("statusText"), o.optString("serial")))
             }
         } catch (_: Exception) { /* corrupt list: start fresh, legacy below still migrates */ }
         // Migrate the pre-v0.1.8 single remembered printer into the saved list.
@@ -1376,6 +1379,7 @@ class MainActivity : Activity() {
         choice.source = pr.getString("source", "Flatbed") ?: "Flatbed"
         choice.dpi = pr.getInt("dpi", 300); choice.colorMode = pr.getString("color", "RGB24") ?: "RGB24"
         choice.format = pr.getString("format", "image/jpeg") ?: "image/jpeg"
+        presetName = pr.getString("preset", "Custom") ?: "Custom"
         choice.pageName = pr.getString("page", "A4") ?: "A4"
         choice.width300 = pr.getInt("w", 2480); choice.height300 = pr.getInt("h", 3508)
         choice.duplex = pr.getBoolean("duplex", false)
@@ -1386,14 +1390,24 @@ class MainActivity : Activity() {
     private fun persistChoice() { choiceSaved = true; saveSaved() }
 
     // ---------- Saved scanners ----------
-    private fun rememberScanner(ep: ScannerEndpoint, statusText: String = "") {
+    private fun normName(s: String) = s.lowercase().replace(Regex("[^a-z0-9]"), "")
+    private fun rememberScanner(ep: ScannerEndpoint, statusText: String = "",
+                                serial: String = "") {
         val now = System.currentTimeMillis()
+        // Re-match by host, else serial, else model name: an IP change
+        // after a router restart updates the saved entry, no duplicate.
         val existing = savedScanners.firstOrNull { savedKey(it.ep) == savedKey(ep) }
+            ?: savedScanners.firstOrNull {
+                serial.isNotEmpty() && it.serial.isNotEmpty() && it.serial == serial }
+            ?: savedScanners.firstOrNull {
+                normName(it.ep.name).isNotEmpty() &&
+                    normName(it.ep.name) == normName(ep.name) }
         if (existing == null) {
-            savedScanners.add(SavedScanner(ep.copy(), now, now, true, statusText))
+            savedScanners.add(SavedScanner(ep.copy(), now, now, true, statusText, serial))
         } else {
             existing.ep = ep.copy(); existing.lastUsed = now; existing.lastSeen = now
             existing.online = true
+            if (serial.isNotEmpty()) existing.serial = serial
             if (statusText.isNotEmpty()) existing.statusText = statusText
         }
         savedScanners.sortByDescending { it.lastUsed }
@@ -1663,6 +1677,9 @@ class MainActivity : Activity() {
             13f, AMBER).apply { setPadding(0, dp(10), 0, 0) })
         status?.problem()?.let { col.addView(tv(it, 13.5f, AMBER)
             .apply { setPadding(0, dp(10), 0, 0) }) }
+        col.addView(eyebrow("Preset"))
+        col.addView(chipRow(listOf("Document", "Photo", "ID card", "Receipt", "Custom"),
+            presetName) { picked -> applyPreset(picked, cp) })
         col.addView(eyebrow("Scan from"))
         col.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1686,7 +1703,7 @@ class MainActivity : Activity() {
                         if (i == 0) rightMargin = dp(6) else leftMargin = dp(6)
                     }
                     if (available) setOnClickListener {
-                        pressAnim(this); choice.source = src
+                        pressAnim(this); choice.source = src; presetName = "Custom"
                         persistChoice(); render()
                     }
                 }
@@ -1703,22 +1720,22 @@ class MainActivity : Activity() {
             addView(chipRow(sizes.map { it.first }, choice.pageName) { picked ->
                 val z = sizes.first { it.first == picked }
                 choice.pageName = z.first; choice.width300 = z.second; choice.height300 = z.third
-                persistChoice(); render()
+                presetName = "Custom"; persistChoice(); render()
             })
             addView(groupLabel("Colour"))
             addView(chipRow(cp.colorModes.map { colorLabel(it) }, colorLabel(choice.colorMode)) { picked ->
                 choice.colorMode = cp.colorModes.first { colorLabel(it) == picked }
-                persistChoice(); render()
+                presetName = "Custom"; persistChoice(); render()
             })
             addView(groupLabel("Resolution"))
             addView(chipRow(cp.resolutionsFor(choice.source).map { it.toString() },
                 cp.clampDpi(choice.source, choice.dpi).toString()) {
-                choice.dpi = it.toInt(); persistChoice(); render()
+                choice.dpi = it.toInt(); presetName = "Custom"; persistChoice(); render()
             })
             addView(groupLabel("Format"))
             addView(chipRow(cp.imageFormats().map { formatLabel(it) }, formatLabel(choice.format)) { picked ->
                 choice.format = cp.imageFormats().first { formatLabel(it) == picked }
-                persistChoice(); render()
+                presetName = "Custom"; persistChoice(); render()
             })
             addView(divider())
             // Advanced stays hidden behind one quiet row.
@@ -1944,7 +1961,8 @@ class MainActivity : Activity() {
     private fun pageSizes(cp: Caps): List<Triple<String, Int, Int>> {
         val all = listOf(
             Triple("A4", 2480, 3508), Triple("Letter", 2550, 3300),
-            Triple("Legal", 2550, 4200), Triple("A5", 1748, 2480))
+            Triple("Legal", 2550, 4200), Triple("A5", 1748, 2480),
+            Triple("ID card", 1011, 638))  // 85.6 x 54 mm
         val fits = if (cp.maxWidth300 > 0 && cp.maxHeight300 > 0)
             all.filter { it.second <= cp.maxWidth300 + 60 && it.third <= cp.maxHeight300 + 60 } else all
         val out = (if (fits.isEmpty()) all.take(1) else fits).toMutableList()
@@ -1953,6 +1971,32 @@ class MainActivity : Activity() {
         return out
     }
 
+    private fun applyPreset(name: String, cp: Caps) {
+        presetName = name
+        fun size(n: String) = pageSizes(cp).firstOrNull { it.first == n }
+        fun setSize(n: String) { size(n)?.let {
+            choice.pageName = it.first; choice.width300 = it.second
+            choice.height300 = it.third } }
+        fun color(m: String) { if (m in cp.colorModes) choice.colorMode = m }
+        when (name) {
+            "Document" -> { setSize("A4"); choice.dpi = cp.clampDpi(choice.source, 300)
+                color("RGB24"); choice.format = "image/jpeg" }
+            "Photo" -> { if (cp.hasPlaten) choice.source = "Flatbed"
+                setSize("Max area"); if (choice.pageName != "Max area") setSize("A4")
+                choice.dpi = cp.clampDpi(choice.source, 600)
+                color("RGB24"); choice.format = "image/jpeg" }
+            "ID card" -> { if (cp.hasPlaten) choice.source = "Flatbed"
+                setSize("ID card"); choice.dpi = cp.clampDpi(choice.source, 300)
+                color("RGB24"); choice.format = "image/jpeg" }
+            "Receipt" -> { if (cp.hasAdf) choice.source = "ADF"
+                setSize("A5"); choice.dpi = cp.clampDpi(choice.source, 200)
+                color("Grayscale8"); choice.format = "image/jpeg" }
+            else -> { /* Custom: keep current settings exactly */ }
+        }
+        if (choice.format !in cp.imageFormats())
+            choice.format = cp.imageFormats().first()
+        persistChoice(); render()
+    }
     private fun connect(ep: ScannerEndpoint, silent: Boolean = false) {
         if (!silent) { busy = true; busyText = "Connecting to ${ep.host}…"; banner = null; render() }
         io.execute {
@@ -2004,7 +2048,7 @@ class MainActivity : Activity() {
                         // snapshot if this source cannot reach them.
                     }
                     if (ep.name == "Scanner" && c.makeModel.isNotEmpty()) ep.name = c.makeModel
-                    rememberScanner(ep, s?.human() ?: "")
+                    rememberScanner(ep, s?.human() ?: "", c.serial)
                     if (silent) { render(); return@runOnUiThread }
                     screen = Screen.SCANNER
                     showBanner("Connected. ${c.sources().joinToString(" + ")}" +
@@ -2066,6 +2110,20 @@ class MainActivity : Activity() {
     // use flatbed (his explicit choice, becomes the new previous source),
     // or cancel. If the scanner does not report ADF state, the ADF scan is
     // attempted and this same dialog appears if it fails for empty feeder.
+    private fun rescanPage() {
+        if (busy || scanning || pages.isEmpty()) return
+        val ep = endpoint ?: run {
+            showBanner("No scanner connected. Set up your printer in Settings first.", true)
+            screen = Screen.SETTINGS; render(); return
+        }
+        val idx = selected.coerceIn(0, pages.lastIndex)
+        GlassAlertBuilder()
+            .setTitle("Rescan page ${idx + 1}?")
+            .setMessage("Scan again with ${choiceSummary()}. The new scan " +
+                "replaces this page in the same position; its edits are reset.")
+            .setPositiveButton("Rescan") { _, _ -> doScan(ep, idx) }
+            .setNegativeButton("Cancel", null).show()
+    }
     private fun scanAnotherPage() {
         if (busy || scanning || adfDialogShowing) return  // ignore double-taps
         val ep = endpoint ?: run {
@@ -2114,7 +2172,7 @@ class MainActivity : Activity() {
             if (choice.duplex && choice.source == "ADF") " \u00b7 duplex" else ""
     // ADF was the previous source but the feeder has no paper. Ask, never
     // silently switch source. All other settings stay exactly as before.
-    private fun showAdfEmptyDialog(ep: ScannerEndpoint) {
+    private fun showAdfEmptyDialog(ep: ScannerEndpoint, replaceIndex: Int = -1) {
         if (isFinishing || adfDialogShowing) return
         busy = false; scanning = false; lastScanFailed = true
         val flatbedAvailable = caps == null || caps!!.sources().contains("Flatbed")
@@ -2129,7 +2187,7 @@ class MainActivity : Activity() {
                  else ".") +
                 " Nothing has been scanned yet.")
             .setPositiveButton("Load paper in ADF") { _, _ ->
-                adfDialogShowing = false; doScan(ep)  // exact previous ADF scan
+                adfDialogShowing = false; doScan(ep, replaceIndex)
             }
             .setNeutralButton("Cancel") { _, _ ->
                 adfDialogShowing = false
@@ -2145,12 +2203,12 @@ class MainActivity : Activity() {
             adfDialogShowing = false
             // His explicit choice: flatbed becomes the previous source for
             // the next +, every other setting stays exactly the same.
-            choice.source = "Flatbed"; persistChoice(); doScan(ep)
+            choice.source = "Flatbed"; persistChoice(); doScan(ep, replaceIndex)
         }
         render()
         b.show()
     }
-    private fun doScan(ep: ScannerEndpoint) {
+    private fun doScan(ep: ScannerEndpoint, replaceIndex: Int = -1) {
         if (busy || scanning || adfDialogShowing) return
         persistChoice()  // this source/settings are now the previous ones
         // Refresh status first: catches ADF empty / busy / jam before job.
@@ -2169,17 +2227,17 @@ class MainActivity : Activity() {
                         busy = false; lastScanFailed = true
                         showBanner("Scanner is busy with another job. Wait a moment, then Retry.", true) }
                     choice.source == "ADF" && adfEmpty(fresh) -> {
-                        busy = false; showAdfEmptyDialog(ep) }
+                        busy = false; showAdfEmptyDialog(ep, replaceIndex) }
                     // Status unknown/unreachable or ADF state not reported:
                     // attempt the exact previous scan anyway. If the feeder
                     // turns out empty, beginScan shows the fallback dialog;
                     // if truly offline, its error banner explains.
-                    else -> beginScan(ep)
+                    else -> beginScan(ep, replaceIndex)
                 }
             }
         }
     }
-    private fun beginScan(ep: ScannerEndpoint) {
+    private fun beginScan(ep: ScannerEndpoint, replaceIndex: Int = -1) {
         // Snapshot the exact previous choice for this job. Only capability
         // clamps apply to the snapshot (DPI this source cannot reach,
         // duplex only on a duplex ADF) — the saved choice is never mutated,
@@ -2190,6 +2248,7 @@ class MainActivity : Activity() {
         busy = true; scanning = true
         busyText = "Starting scan (${used.source})\u2026"; banner = null; render()
         val before = pages.size
+        var replacedOnce = false
         io.execute {
             try {
                 val n = Escl.scan(ep, used, caps,
@@ -2197,13 +2256,28 @@ class MainActivity : Activity() {
                     onPage = { bytes, ct ->
                         val page = Store.addPageBytes(this, bytes, ct)
                         runOnUiThread {
-                            pages.add(page); selected = pages.lastIndex
+                            if (replaceIndex in pages.indices &&
+                                pages[replaceIndex].id != page.id &&
+                                pages.none { it.id == page.id } &&
+                                !replacedOnce) {
+                                // Rescan: replace in place, keep position.
+                                replacedOnce = true
+                                val old = pages[replaceIndex]
+                                pages[replaceIndex] = page
+                                if (old.file != page.file) File(old.file).delete()
+                                selected = replaceIndex
+                            } else {
+                                pages.add(page); selected = pages.lastIndex
+                            }
                             Store.saveSession(this, pages)
                         }
                     })
                 runOnUiThread {
                     busy = false; scanning = false; lastScanFailed = false; screen = Screen.EDIT
-                    showBanner("Scan complete: $n page(s) added from ${used.source} " +
+                    showBanner(if (replacedOnce)
+                        "Page ${replaceIndex + 1} rescanned from ${used.source} " +
+                        "(${pages.size} total). Tap + to scan another page, or Export PDF."
+                        else "Scan complete: $n page(s) added from ${used.source} " +
                         "(${pages.size} total). Tap + to scan another page with the " +
                         "same settings, or Export PDF.")
                 }
@@ -2213,10 +2287,8 @@ class MainActivity : Activity() {
                     if (pages.size > before) screen = Screen.EDIT
                     val msg = e.message ?: "Scan failed."
                     if (used.source == "ADF" && pages.size == before &&
-                        isAdfEmptyError(msg)) {
-                        // Status did not warn us, the job did: same choice,
-                        // no silent flatbed scan.
-                        showAdfEmptyDialog(ep)
+                        !replacedOnce && isAdfEmptyError(msg)) {
+                        showAdfEmptyDialog(ep, replaceIndex)
                     } else {
                         val kept = if (pages.size > before)
                             " ${pages.size - before} page(s) already received were kept." else ""
@@ -2291,6 +2363,22 @@ class MainActivity : Activity() {
                     else if (rank(scheme, i.port) <
                              rank(discovered[idx].scheme, discovered[idx].port))
                         discovered[idx] = cand   // keep best endpoint, hide duplicates
+                    // IP-change re-match: same model name at a new address
+                    // updates the saved entry (and current endpoint).
+                    savedScanners.firstOrNull {
+                        normName(it.ep.name).isNotEmpty() &&
+                            normName(it.ep.name) == normName(model) &&
+                            savedKey(it.ep) != host.lowercase()
+                    }?.let { sv ->
+                        val wasCurrent = endpoint?.let { e ->
+                            savedKey(e) == savedKey(sv.ep) } == true
+                        sv.ep = cand.copy(allowSelfSigned = sv.ep.allowSelfSigned)
+                        sv.online = true; sv.lastSeen = System.currentTimeMillis()
+                        if (wasCurrent) endpoint = sv.ep.copy()
+                        saveSaved()
+                        showBanner("${sv.ep.name} found at new address $host — " +
+                            "saved scanner updated.")
+                    }
                     render()
                 }
                 resolveNext(schemeHint)
@@ -2536,6 +2624,9 @@ class MainActivity : Activity() {
                         }
                         .setNegativeButton("Cancel", null).show()
                 }))
+            addView(actionRow(
+                smallBtn("Rescan this page") { rescanPage() },
+                smallBtn("Import image") { importImage() }))
             addView(actionRow(
                 smallBtn("Reset crop") {
                     page.cropL = 0f; page.cropT = 0f; page.cropR = 0f; page.cropB = 0f; saveRender()
