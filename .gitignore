@@ -1,3 +1,8 @@
 keys/
 build/
 *.apk
+*.aab
+*.keystore
+*.jks
+local.properties
+.muse-github-snapshot-sync.json
