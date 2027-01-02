@@ -325,6 +325,22 @@ object DocProcessTest {
             Docx.imageEmu(4000, 1000).first <= 6_750_000L &&
             Docx.imageEmu(1000, 4000).second <= 9_930_000L)
 
+        // 17. Crop drag (v0.7.1 jitter/crash fix): absolute math.
+        val cd1 = DocProcess.cropDrag(6, 0f, 0f, 0f, 0f, -0.2f, 0f)
+        check("crop right handle in", kotlin.math.abs(cd1[2] - 0.2f) < 1e-4f, "${cd1.toList()}")
+        val cd2 = DocProcess.cropDrag(6, 0f, 0f, 0f, 0f, -2f, 0f)
+        check("crop min size clamp", kotlin.math.abs(cd2[2] - 0.88f) < 1e-4f, "${cd2.toList()}")
+        val cd3 = DocProcess.cropDrag(1, 0.1f, 0.1f, 0.1f, 0.1f, 0.05f, -0.05f)
+        check("crop corner absolute", kotlin.math.abs(cd3[0]-0.15f)<1e-4f && kotlin.math.abs(cd3[1]-0.05f)<1e-4f, "${cd3.toList()}")
+        // Same total travel in many small steps == one step (no drift).
+        var acc = floatArrayOf(0f,0f,0f,0f)
+        repeat(20) { acc = DocProcess.cropDrag(6, 0f,0f,0f,0f, -0.01f*(it+1), 0f) }
+        check("crop no accumulation drift", kotlin.math.abs(acc[2]-0.2f)<1e-4f, "${acc.toList()}")
+        val cd5 = DocProcess.cropDrag(9, 0.1f,0.1f,0.1f,0.1f, 0.5f, 0f)
+        check("crop move clamps", kotlin.math.abs(cd5[0]-0.2f)<1e-4f && cd5[2]==0f, "${cd5.toList()}")
+        val cd6 = DocProcess.cropDrag(5, 0f,0f,0.5f,0f, 0.9f, 0f)
+        check("crop left vs fixed right", kotlin.math.abs(cd6[0]-0.38f)<1e-4f, "${cd6.toList()}")
+
         println("DocProcess tests: $passed passed, $failed failed")
         if (failed > 0) kotlin.system.exitProcess(1)
     }

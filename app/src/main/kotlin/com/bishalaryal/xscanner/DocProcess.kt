@@ -13,6 +13,36 @@ import kotlin.math.sqrt
  * TL, TR, BR, BL order unless stated otherwise.
  */
 object DocProcess {
+    /** Absolute crop drag: result depends only on drag-start crop + total
+     *  finger travel, never on per-event deltas, so coalesced/dropped
+     *  MOVE events cannot accumulate jitter or drift. Returns l,t,r,b. */
+    fun cropDrag(mode: Int, sl: Float, st: Float, sr: Float, sb: Float,
+                 dx: Float, dy: Float): FloatArray {
+        var l = sl; var t = st; var r = sr; var b = sb
+        val minSize = 0.12f
+        when (mode) {
+            1 -> { l += dx; t += dy }
+            2 -> { r -= dx; t += dy }
+            3 -> { l += dx; b -= dy }
+            4 -> { r -= dx; b -= dy }
+            5 -> l += dx
+            6 -> r -= dx
+            7 -> t += dy
+            8 -> b -= dy
+            9 -> {
+                val mx = dx.coerceIn(-sl, sr); val my = dy.coerceIn(-st, sb)
+                l += mx; r -= mx; t += my; b -= my
+            }
+        }
+        // Clamp each moving side against the FIXED opposite side from
+        // drag start (not the just-mutated value) — no oscillation.
+        if (mode in intArrayOf(1,3,5)) l = l.coerceIn(0f, 1f - minSize - sr)
+        if (mode in intArrayOf(2,4,6)) r = r.coerceIn(0f, 1f - minSize - sl)
+        if (mode in intArrayOf(1,2,7)) t = t.coerceIn(0f, 1f - minSize - sb)
+        if (mode in intArrayOf(3,4,8)) b = b.coerceIn(0f, 1f - minSize - st)
+        return floatArrayOf(l, t, r, b)
+    }
+
     data class Pt(val x: Float, val y: Float)
 
     // ---------- basic pixel helpers ----------

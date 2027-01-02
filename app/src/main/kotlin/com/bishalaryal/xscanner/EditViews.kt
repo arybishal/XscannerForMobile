@@ -46,6 +46,9 @@ class EditorView(ctx: Context, private val accent: Int,
     private var dragMode = 0 // 0 none 1 TL 2 TR 3 BL 4 BR 5 L 6 R 7 T 8 B 9 move-crop
     private var cropChanged = false
     private var lastX = 0f; private var lastY = 0f
+    // Drag-start snapshot for absolute (jitter-free) crop math.
+    private var startX = 0f; private var startY = 0f
+    private var sl = 0f; private var st = 0f; private var sr = 0f; private var sb = 0f
     private val density = resources.displayMetrics.density
     private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val dimPaint = Paint().apply { color = Color.argb(150, 0, 0, 0) }
@@ -153,8 +156,8 @@ class EditorView(ctx: Context, private val accent: Int,
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val b = bmp
-        val img = imgRect()
+        val b = bmp?.takeUnless { it.isRecycled }
+        val img = if (b == null) null else imgRect()
         if (b == null || img == null) {
             canvas.drawText("Loading page\u2026", width / 2f, height / 2f, hintPaint)
             return
@@ -219,6 +222,7 @@ class EditorView(ctx: Context, private val accent: Int,
                 }
                 cropChanged = false
                 lastX = e.x; lastY = e.y
+                startX = e.x; startY = e.y; sl = l; st = t; sr = r; sb = b
                 // Capture the gesture: pinch-zoom, crop drag and pan are
                 // handled here; a plain drag outside the box at 100% zoom
                 // is forwarded to the page scroll below.
@@ -233,28 +237,17 @@ class EditorView(ctx: Context, private val accent: Int,
                 val dxPx = e.x - lastX; val dyPx = e.y - lastY
                 if (!scaler.isInProgress && e.pointerCount == 1) {
                     if (dragMode != 0) {
-                        val dx = dxPx / max(1f, img.width())
-                        val dy = dyPx / max(1f, img.height())
-                        val minSize = 0.12f // keep at least 12% of the page
-                        when (dragMode) {
-                            1 -> { l += dx; t += dy }
-                            2 -> { r -= dx; t += dy }
-                            3 -> { l += dx; b -= dy }
-                            4 -> { r -= dx; b -= dy }
-                            5 -> l += dx
-                            6 -> r -= dx
-                            7 -> t += dy
-                            8 -> b -= dy
-                            9 -> {
-                                val mx = dx.coerceIn(-l, r); val my = dy.coerceIn(-t, b)
-                                l += mx; r -= mx; t += my; b -= my
-                            }
+                        // Absolute from drag start: no delta accumulation,
+                        // so the handle tracks the finger 1:1 with no jitter.
+                        val dx = (e.x - startX) / max(1f, img.width())
+                        val dy = (e.y - startY) / max(1f, img.height())
+                        val c2 = DocProcess.cropDrag(dragMode, sl, st, sr, sb, dx, dy)
+                        if (c2[0] != l || c2[1] != t || c2[2] != r || c2[3] != b) {
+                            l = c2[0]; t = c2[1]; r = c2[2]; b = c2[3]
+                            cropChanged = true
+                            onChange(l, t, r, b)
+                            invalidate()
                         }
-                        l = l.coerceIn(0f, 1f - minSize - r); r = r.coerceIn(0f, 1f - minSize - l)
-                        t = t.coerceIn(0f, 1f - minSize - b); b = b.coerceIn(0f, 1f - minSize - t)
-                        cropChanged = true
-                        onChange(l, t, r, b)
-                        invalidate()
                     } else if (zoom > 1f) {
                         offX += dxPx; offY += dyPx; invalidate()
                     } else {

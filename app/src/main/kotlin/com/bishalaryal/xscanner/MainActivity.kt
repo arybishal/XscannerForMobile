@@ -4887,7 +4887,7 @@ class MainActivity : Activity() {
             val editor = EditorView(this@MainActivity, TEAL, MUTED,
                 d[0], d[1], d[2], d[3],
                 visualScale = page.scale,
-                onDone = { saveRender() })
+                onDone = { saveSessionAsync() })
             { dl, dt, dr, db -> applyDisplayedCrop(page, dl, dt, dr, db) }.apply {
                 // Frame/panel glass only — page image never tinted.
                 background = glassBg(Color.WHITE, 1f, 14, BORDER)
@@ -5084,7 +5084,7 @@ class MainActivity : Activity() {
             270 -> { p.cropL = db; p.cropT = dl; p.cropR = dt; p.cropB = dr }
             else -> { p.cropL = dl; p.cropT = dt; p.cropR = dr; p.cropB = db }
         }
-        Store.saveSession(this, pages)  // live-save; preview refreshes on next render
+        // In-memory only during drag; saved once on finger-up.
     }
     /**
      * Full-screen is the SAME editor in zoom mode — same EditorView, same
@@ -5105,7 +5105,7 @@ class MainActivity : Activity() {
         val editor = EditorView(this, TEAL, Color.WHITE,
             d[0], d[1], d[2], d[3],
             visualScale = page.scale,
-            onDone = { Store.saveSession(this, pages) })
+            onDone = { saveSessionAsync() })
         { dl, dt, dr, db -> applyDisplayedCrop(page, dl, dt, dr, db) }.apply {
             contentDescription = "Page ${selected + 1} editor, full screen. " +
                 "Drag the crop handles to crop, pinch to zoom."
@@ -5152,6 +5152,15 @@ class MainActivity : Activity() {
         dialog.show()
     }
     private fun saveRender() { Store.saveSession(this, pages); render() }
+    /** Crop edits save off the UI thread from a snapshot. Per-move fsync
+     *  on the UI thread caused handle jitter/ANR; a full render() on
+     *  finger-up rebuilt the whole Pages tree + re-decoded every bitmap
+     *  and could close the app under memory pressure. Neither happens
+     *  now: values update in memory during drag, one async save on up. */
+    private fun saveSessionAsync() {
+        val snapshot = pages.map { it.copy() }
+        io.execute { try { Store.saveSession(this, snapshot) } catch (_: Throwable) {} }
+    }
     private fun slider(label: String, value: Int, max: Int,
                        format: (Int) -> String = { it.toString() },
                        onSet: (Int) -> Unit): View {

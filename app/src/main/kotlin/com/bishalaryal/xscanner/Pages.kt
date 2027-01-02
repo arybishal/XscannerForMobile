@@ -66,7 +66,7 @@ object Store {
         }
         if (!tmp.renameTo(file)) { file.writeText(text); tmp.delete() }
     }
-    fun saveSession(ctx: Context, pages: List<PageItem>) {
+    @Synchronized fun saveSession(ctx: Context, pages: List<PageItem>) {
         val arr = JSONArray(); pages.forEach { arr.put(it.toJson()) }
         atomicWrite(File(ctx.filesDir, "session.json"), arr.toString())
     }

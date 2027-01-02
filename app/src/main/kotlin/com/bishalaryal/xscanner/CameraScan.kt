@@ -262,6 +262,9 @@ class CornerView(
         set(v) { field = v; invalidate() }
     val corners: FloatArray = initial.copyOf(8)
     private var dragIndex = -1
+    private var grabDX = 0f; private var grabDY = 0f // finger-to-corner offset
+    private val imgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val quadPath = android.graphics.Path()
     private val density = resources.displayMetrics.density
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = accent; style = Paint.Style.STROKE
@@ -291,12 +294,11 @@ class CornerView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val bmp = bitmap ?: return
+        val bmp = bitmap?.takeUnless { it.isRecycled } ?: return
         val r = imageRect()
         canvas.drawBitmap(bmp, null,
-            android.graphics.RectF(r[0], r[1], r[2], r[3]),
-            Paint(Paint.FILTER_BITMAP_FLAG))
-        val path = android.graphics.Path()
+            android.graphics.RectF(r[0], r[1], r[2], r[3]), imgPaint)
+        val path = quadPath; path.reset()
         for (i in 0 until 4) {
             val (x, y) = pointPx(i, r)
             if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
@@ -325,7 +327,10 @@ class CornerView(
                 dragIndex = best
                 if (best >= 0) {
                     parent?.requestDisallowInterceptTouchEvent(true)
-                    moveCorner(e, r)
+                    // Keep the grab offset: corner must NOT snap to the
+                    // finger centre on touch-down (that jump read as jitter).
+                    val (cx, cy) = pointPx(best, r)
+                    grabDX = cx - e.x; grabDY = cy - e.y
                 }
                 return best >= 0
             }
@@ -334,15 +339,17 @@ class CornerView(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (dragIndex >= 0) {
-                    dragIndex = -1; performClick(); return true
+                    dragIndex = -1
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    performClick(); return true
                 }
             }
         }
         return super.onTouchEvent(e)
     }
     private fun moveCorner(e: MotionEvent, r: FloatArray) {
-        val nx = ((e.x - r[0]) / max(1f, r[2] - r[0])).coerceIn(0f, 1f)
-        val ny = ((e.y - r[1]) / max(1f, r[3] - r[1])).coerceIn(0f, 1f)
+        val nx = ((e.x + grabDX - r[0]) / max(1f, r[2] - r[0])).coerceIn(0f, 1f)
+        val ny = ((e.y + grabDY - r[1]) / max(1f, r[3] - r[1])).coerceIn(0f, 1f)
         corners[dragIndex * 2] = nx; corners[dragIndex * 2 + 1] = ny
         invalidate(); onChange(corners)
     }

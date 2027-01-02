@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.7.1 — Crop crash + jitter fix (2 Jan 2027)
+
+- Fixed app closing after crop/resize on Pages: crop drag no longer
+  writes to disk on every finger move (fsync storm on the UI thread)
+  and finger-up no longer rebuilds the whole Pages screen and
+  re-decodes every bitmap. One async save on release.
+- Fixed crop-handle jitter (Pages editor and camera corner adjust):
+  absolute drag math from drag-start, corner grab-offset kept (no
+  snap-to-finger), recycled-bitmap draw guards.
+
 Full notes and APK downloads for every version: https://github.com/arybishal/XscannerForMobile/releases
 
 ## v0.7.0 — Extract Text OCR + Gradle build (2 Jan 2027)
