@@ -225,6 +225,12 @@ class MainActivity : Activity() {
     private var exportW300 = 2480; private var exportH300 = 3508
     private var presetName = "Custom"
     private var selected = 0
+    // Page delete + Undo (v0.7.3): the last deleted page is kept (with
+    // its file untouched) while the Undo bar shows; the file is only
+    // removed when the bar expires or another page is deleted.
+    private var pendingDeleted: PageDeleteLogic.Deleted<PageItem>? = null
+    private val undoHandler = Handler(Looper.getMainLooper())
+    private var undoExpire: Runnable? = null
     // Pages bitmap lifecycle: decode off the UI thread, recycle the previous
     // screen's bitmaps after the new tree is shown. Without this every
     // render leaked a preview+crop+thumbnails until OOM closed the app.
@@ -280,6 +286,9 @@ class MainActivity : Activity() {
         if (System.currentTimeMillis() - lastSavedCheckAt > 20_000L) checkSavedScanners()
     }
     override fun onDestroy() {
+        // Undo is gone with the activity: settle a pending page delete
+        // so its file is not orphaned in session storage.
+        finalizePendingDelete()
         manualAnimGen++; manualAnimator?.cancel(); manualAnimator = null
         savedHandler.removeCallbacks(savedCheckRunnable); stopDiscovery()
         closeCamera2()
@@ -1008,6 +1017,142 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------- page delete + Undo (v0.7.3) ----------
+    /**
+     * Delete the page at [index] immediately (thumbnail X badge and
+     * the editor Delete button share this path) and offer Undo for a
+     * few seconds. The page object and its file stay alive until the
+     * Undo bar expires, so Undo restores the page at the same index
+     * with its edits and source intact. Selection moves to the
+     * neighbour page; deleting the last page shows the empty state.
+     * Session autosave runs through saveRender() either way.
+     */
+    private fun deletePageAt(index: Int) {
+        // Only one Undo slot: a new delete settles the previous one.
+        finalizePendingDelete()
+        val deleted = PageDeleteLogic.deleteAt(pages, index, selected) ?: return
+        pendingDeleted = deleted
+        selected = deleted.newSelected
+        saveRender()
+        showUndoBar(index + 1)
+        val expire = Runnable { finalizePendingDelete() }
+        undoExpire = expire
+        undoHandler.postDelayed(expire, 6000L)
+    }
+    private fun undoDeletePage() {
+        val deleted = pendingDeleted ?: return
+        undoExpire?.let { undoHandler.removeCallbacks(it) }; undoExpire = null
+        pendingDeleted = null
+        dismissUndoBar()
+        selected = PageDeleteLogic.undo(pages, deleted)
+        saveRender()
+        toast("Page ${deleted.index + 1} restored")
+    }
+    /** Undo window over: remove the bar and delete the page file,
+     *  unless a remaining page (a duplicate) still uses that file. */
+    private fun finalizePendingDelete() {
+        undoExpire?.let { undoHandler.removeCallbacks(it) }; undoExpire = null
+        dismissUndoBar()
+        val deleted = pendingDeleted ?: return
+        pendingDeleted = null
+        val stillUsed = pages.map { it.file } + ocrPageItems.map { it.file }
+        if (PageDeleteLogic.shouldDeleteFile(deleted.page.file, stillUsed)) {
+            val file = File(deleted.page.file)
+            io.execute { try { file.delete() } catch (_: Throwable) {} }
+        }
+    }
+    private fun dismissUndoBar() {
+        try {
+            val decor = window.decorView as? ViewGroup ?: return
+            decor.findViewWithTag<View>("undoBar")?.let { decor.removeView(it) }
+        } catch (_: Throwable) { /* bar already gone */ }
+    }
+    /** Snackbar-like bar above the bottom nav: "Page N deleted" + Undo.
+     *  Auto-dismisses when the delete is finalized (6s). */
+    private fun showUndoBar(pageNumber: Int) {
+        try {
+            val decor = window.decorView as? ViewGroup
+                ?: throw IllegalStateException("no decor")
+            decor.findViewWithTag<View>("undoBar")?.let { decor.removeView(it) }
+            decor.findViewWithTag<View>("glassToast")?.let { decor.removeView(it) }
+            val bar = LinearLayout(this).apply {
+                tag = "undoBar"
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = glassBg(INK, 1f, 16)
+                elevation = dp(6).toFloat()
+                setPadding(dp(16), dp(6), dp(6), dp(6))
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                    leftMargin = dp(16); rightMargin = dp(16)
+                    bottomMargin = dp(84) + navInset
+                }
+                addView(tv("Page $pageNumber deleted", 14f, BG).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                addView(Button(this@MainActivity).apply {
+                    text = "Undo"; isAllCaps = false; textSize = 14f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    setTextColor(INK)
+                    background = glassBg(BG, 1f, 12)
+                    minHeight = dp(48); minWidth = dp(76)
+                    stateListAnimator = null
+                    contentDescription = "Undo delete page $pageNumber"
+                    setOnClickListener { undoDeletePage() }
+                })
+                if (!reducedMotion()) alpha = 0f
+            }
+            decor.addView(bar)
+            if (!reducedMotion())
+                bar.animate().alpha(1f).setDuration(180).start()
+            bar.announceForAccessibility(
+                "Page $pageNumber deleted. Undo available.")
+        } catch (_: Throwable) {
+            // No overlay possible: the delete already happened and was
+            // autosaved; say so plainly instead of failing silently.
+            toast("Page $pageNumber deleted")
+        }
+    }
+    /**
+     * Small circular X badge for a page thumbnail's top-right corner:
+     * a 24dp circle (INK fill, BG icon + hairline ring, so it reads
+     * in light and dark theme over any page image) inside a 48dp
+     * touch target. The target consumes its own taps and long-press,
+     * so it never selects the page or starts drag-reorder.
+     */
+    private fun deletePageBadge(index: Int): View {
+        val badge = FrameLayout(this).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(INK)
+                setStroke(dp(1), BG)
+            }
+            elevation = dp(3).toFloat()
+            layoutParams = FrameLayout.LayoutParams(dp(24), dp(24),
+                Gravity.TOP or Gravity.END)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_close); setColorFilter(BG)
+                contentDescription = null
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                layoutParams = FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER)
+            })
+        }
+        return FrameLayout(this).apply {
+            contentDescription = "Delete page ${index + 1}"
+            isClickable = true; isFocusable = true
+            layoutParams = FrameLayout.LayoutParams(dp(48), dp(48),
+                Gravity.TOP or Gravity.END)
+            addView(badge)
+            setOnClickListener { deletePageAt(index) }
+            // Long-press on the X must not start thumbnail reorder.
+            setOnLongClickListener { true }
+        }
+    }
+
     // ---------- shell ----------
     private fun render() {
         if (camStage == 4) { renderCameraScreen(); return }
@@ -1098,6 +1243,7 @@ class MainActivity : Activity() {
                     "if it repeats, export or clear the document.", 12f, MUTED))
                 addView(btn("Go Home") { screen = Screen.HOME; render() })
                 if (pages.isNotEmpty()) addView(btn("Clear document", false) {
+                    finalizePendingDelete()
                     pages.forEach { File(it.file).delete() }; pages.clear()
                     selected = 0; Store.saveSession(this@MainActivity, pages)
                     screen = Screen.HOME; render()
@@ -4793,7 +4939,7 @@ class MainActivity : Activity() {
         val newBitmaps = mutableListOf<Bitmap>()
         recycleLater(shownBitmaps.toList()); shownBitmaps = newBitmaps
         col.addView(screenTitle("Pages"))
-        col.addView(lede("Tap a page to edit. Long-press to reorder."))
+        col.addView(lede("Tap a page to edit. Tap the X on a page to delete it. Long-press to reorder."))
         if (pages.isEmpty()) {
             col.addView(card().apply {
                 val row = LinearLayout(this@MainActivity).apply {
@@ -4855,11 +5001,25 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            cell.addView(ImageView(this).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                background = glassBg(Color.WHITE, 1f, 8, BORDER)
-                layoutParams = LinearLayout.LayoutParams(dp(60), dp(80))
-                loadPageBitmap(this, p, 160, gen, newBitmaps)
+            // Thumbnail with the X delete badge over its top-right
+            // corner (v0.7.3). The wrapper leaves room above/right of
+            // the image so the 24dp badge straddles the corner; its
+            // 48dp touch target sits on top and consumes its touches,
+            // so tapping/long-pressing the X never selects the page
+            // or starts drag-reorder.
+            cell.addView(FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(64), dp(86))
+                addView(ImageView(this@MainActivity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = glassBg(Color.WHITE, 1f, 8, BORDER)
+                    contentDescription = "Page ${i + 1}" +
+                        if (i == selected) ", selected" else ""
+                    layoutParams = FrameLayout.LayoutParams(dp(60), dp(80),
+                        Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                        .apply { topMargin = dp(6) }
+                    loadPageBitmap(this, p, 160, gen, newBitmaps)
+                })
+                addView(deletePageBadge(i))
             })
             cell.addView(tv("Page ${i + 1}", 11.5f, if (i == selected) INK else MUTED, i == selected))
             thumbs.addView(cell)
@@ -4882,7 +5042,7 @@ class MainActivity : Activity() {
         col.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false; setPadding(0, 0, dp(16), dp(4)); addView(thumbs)
         })
-        col.addView(tv("Tap a page to open it in the editor \u00b7 long-press and drag a page to reorder",
+        col.addView(tv("Tap a page to open it in the editor \u00b7 X deletes a page (Undo appears) \u00b7 long-press and drag to reorder",
             11f, MUTED).apply { setPadding(dp(2), 0, dp(2), dp(10)) })
         // ONE editor: a single preview with the crop handles visible on it.
         // No separate preview / crop / edit areas. Pinch zooms this same
@@ -4937,15 +5097,9 @@ class MainActivity : Activity() {
                 smallBtn("Move right") {
                     if (selected < pages.lastIndex) { pages.removeAt(selected); pages.add(selected + 1, page); selected++; saveRender() }
                 },
+                // Same delete + Undo path as the thumbnail X badge.
                 smallBtn("Delete", destructive = true) {
-                    GlassAlertBuilder()
-                        .setTitle("Delete page ${selected + 1}?")
-                        .setMessage("The scanned page file will be removed.")
-                        .setPositiveButton("Delete") { _, _ ->
-                            File(page.file).delete(); pages.removeAt(selected)
-                            selected = selected.coerceAtMost(maxOf(0, pages.lastIndex)); saveRender()
-                        }
-                        .setNegativeButton("Cancel", null).show()
+                    deletePageAt(selected)
                 }))
             addView(actionRow(
                 smallBtn("Rescan this page") { rescanPage() },
@@ -5082,6 +5236,7 @@ class MainActivity : Activity() {
                     .setTitle("Clear all pages?")
                     .setMessage("Exported files and history stay. Scanned pages in this document are removed.")
                     .setPositiveButton("Clear") { _, _ ->
+                        finalizePendingDelete()
                         pages.forEach { File(it.file).delete() }; pages.clear(); selected = 0; saveRender()
                     }.setNegativeButton("Cancel", null).show()
             })
@@ -6254,6 +6409,7 @@ class MainActivity : Activity() {
                     .setNegativeButton("Cancel", null).show()
             })
             addView(btn("Clear current document", false) {
+                finalizePendingDelete()
                 pages.forEach { File(it.file).delete() }; pages.clear(); saveRender(); toast("Document cleared")
             })
         })
