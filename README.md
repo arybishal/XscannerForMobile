@@ -94,8 +94,8 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 - **Search documents** filters your Recents live by name, tag or folder.
 - **8 tools**: Smart Scan, Printer Scan, Import Images, **Import Files**
   (PDF pages rendered into the document, capped at 50 per file),
-  **ID Cards** (front + back composed on one A4 page), Extract Text
-  (OCR, coming in a later phase), **PDF Tools** (compress/export
+  **ID Cards** (front + back composed on one A4 page), **Extract Text**
+  (on-device OCR, English + Nepali/Hindi), **PDF Tools** (compress/export
   quality with size estimate, extract a page, split into single-page
   PDFs, merge PDFs into the document) and **All** tools.
 - **Recents** with page count, source and size, plus a big circular
@@ -103,7 +103,7 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 
 ### Camera scan (v0.4.0, in-app camera in v0.5.0)
 
-- **Scan with your phone camera** — no printer needed. Home → **Smart Scan** (or the big camera button), or Pages → **+** → Camera. A full-screen **in-app camera** (Camera2) with flash Off/Auto/On, **HD quality** toggle, tap-to-focus, **Single / Batch** modes, a mode strip (**Scan, Book, ID Cards, Sign and Smart Erase** functional; Extract Text honestly marked coming soon), big shutter button, **Auto-capture** toggle (steady page edges trigger a cancellable countdown) and Import Images/Files shortcuts.
+- **Scan with your phone camera** — no printer needed. Home → **Smart Scan** (or the big camera button), or Pages → **+** → Camera. A full-screen **in-app camera** (Camera2) with flash Off/Auto/On, **HD quality** toggle, tap-to-focus, **Single / Batch** modes, a mode strip (**Scan, Book, ID Cards, Sign, Smart Erase and Extract Text** — all functional), big shutter button, **Auto-capture** toggle (steady page edges trigger a cancellable countdown) and Import Images/Files shortcuts.
 - **Automatic edge detection** finds the document and pre-fills **4 draggable corners**; drag any corner if it missed, and **perspective correction** straightens tilted paper into a flat page. Detection failure is never a dead end — manual corners always work.
 - **11 filters** with live preview (camera filter screen and Pages editor): Original, **Enhanced** (default), **Magic / Magic Pro** (shadow flattening + contrast, Pro adds sharpening), **No Shadow**, **Lighten**, Grayscale, **B&W / B&W Pro** (adaptive threshold, Pro cleans speckles), Sepia and Invert. Last filter is remembered.
 - **Book mode**: line the book spine up with the centre guide; one spread capture is split into left and right pages, each edge-detected and filtered.
@@ -111,13 +111,34 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 - **Quality settings**: Small / Balanced / High control the saved page resolution and PDF size; **page size** A4 / Letter / ID card. Last filter, quality and size are remembered.
 - **Import from gallery**: pick up to 20 photos at once (system Photo Picker, no storage permission); each goes through the same corners + filter flow.
 - **Mix sources**: camera, gallery and printer pages live in the **same document** — reorder, edit and export one PDF.
-- **Camera permission, explained first**: the in-app camera asks for the CAMERA permission with a plain explanation; deny it and Xscanner falls back to your phone's camera app (the v0.4.0 flow) — never a dead end. Processing is entirely on-device. No SDK, no upload, works offline.
+- **Camera permission, explained first**: the in-app camera asks for the CAMERA permission with a plain explanation; deny it and Xscanner falls back to your phone's camera app (the v0.4.0 flow) — never a dead end. Processing is entirely on-device, no upload, works offline.
 
 ### Edit pages
 
 - Thumbnail strip: **add more pages** into the same document, **reorder, duplicate, delete, rotate**, and **rescan one page** in place.
 - One-preview editor: **crop with drag handles, pinch zoom, brightness, contrast, straighten, resize, greyscale**, rotate and reset. The page image is never tinted by the UI theme.
 - **Annotate**: **Sign** (signature pad, clear, saved for reuse, drag/resize on the page), **Draw** (pen colour/width), **Smart Erase** (cover brush), **Add text** (typed, drag, size/colour) and **Watermark** (diagonal text, opacity, this page or all pages). Marks preview first, flatten into the page on **Apply**, with Undo/Cancel before that.
+
+### Extract Text — OCR (new in v0.7.0)
+
+- **On-device text recognition** with Google ML Kit's **bundled** Latin and
+  Devanagari models: **English**, **Nepali · Hindi**, or **Both** (merged)
+  for mixed pages. No Play Services download, no account, works offline —
+  the models ship inside the APK (universal arm64 + arm32, about
+  21.9 MB vs 0.94 MB in v0.6.0) so OCR works fully offline.
+- Sources: the **current document**, the **current page**, a **camera
+  capture** (Extract Text camera mode) or a **gallery image**.
+- The result is **editable text** with word/character count and page
+  separators — correct any word and the correction is what every export
+  uses. **Copy**, **Share**, **Save TXT** (Downloads or a folder you pick).
+- **Searchable PDF**: our own PDF writer draws the scan picture with an
+  invisible OCR text layer positioned over the printed words (including a
+  generated ToUnicode map, so Devanagari searches/copies correctly).
+- **Word .docx with real text**: editable paragraphs per page, with the
+  page picture optionally included after the text. A pictures-only Word
+  export is still available and labelled as such.
+- Honest limits: printed text only (no handwriting), English +
+  Nepali/Hindi scripts only, and accuracy depends on a flat, well-lit page.
 
 ### Export, share, print
 
@@ -127,7 +148,8 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 - **Share** to any app, **open with** a viewer, **save to a chosen folder** (Storage Access Framework), and **print** through the Android print framework.
 - **Long image**: all pages stitched into one tall JPEG/PNG to share or save.
 - **Pages as images (PDF-to-images)**: save pages straight to the gallery (`Pictures/Xscanner`, MediaStore, no storage permission) or share them as images.
-- **Word .docx**: our own OOXML writer puts each page as a picture in a Word file — honestly **image-based, with no OCR text** — to share or save via the file picker.
+- **Word .docx**: editable OCR-text paragraphs (from Extract Text, corrections included, page picture optional), or a pictures-only Word file — both from our own OOXML writer, to share or save via the file picker.
+- **Searchable PDF**: scan picture + invisible, searchable/copyable OCR text layer (English and Devanagari).
 
 ### App
 
@@ -200,14 +222,15 @@ History lists every export with thumbnail, date, page count and size — rename,
 - **Local network only.** The app talks to the scanner you selected on your Wi-Fi. Plain HTTP and self-signed certificates — common on printers — are allowed **only for that selected local scanner**, never for the internet.
 - **Untrusted scanner input.** XML responses are parsed with DOCTYPE/entities rejected and size limits; scan-job addresses must stay on the same host.
 - **Private storage.** Drafts and scans live in app-private storage, are excluded from Android backup/device transfer, temporary files are cleaned up, and sharing uses `FileProvider` (no `file://` URIs).
-- **Minimal permissions.** Internet/local network, Wi-Fi state and multicast for discovery, and install-packages solely for the in-app updater. No storage, location, camera or contacts permission.
+- **Minimal permissions.** Internet/local network, Wi-Fi state and multicast for discovery, and install-packages solely for the in-app updater. No storage, location or contacts permission; camera only for in-app scanning, with a camera-app fallback.
 
 ## Compatibility and honest limits
 
 - ✅ **Proven:** HP Color LaserJet MFP M283fdw (flatbed + ADF, multi-page PDF) on a real phone.
 - 🟡 **Camera scan (v0.6.0):** auto-capture, Book split and Sign/Smart Erase capture flows are new and static/synthetic-verified only; in-app Camera2 preview/capture is static-verified only; edge detection, perspective warp and filters are unit-tested on synthetic document images; real-camera phone testing is in progress. Busy backgrounds can fool edge detection more often than ML-based scanners — drag the corners to fix it.
 - 🟡 **Expected, untested:** other eSCL/AirScan models from HP, Canon, Brother, Epson, Fujitsu and others. Firmware differences exist — if your model fails, send the diagnostic log via an issue.
-- ❌ **Not in this version:** OCR / searchable PDF, WSD/WS-Scan, USB OTG, WIA/TWAIN (those are Windows driver models), TIFF, cloud backup. A scanner-sent multi-page PDF currently renders its first page only.
+- ❌ **Not in this version:** OCR scripts beyond Latin + Devanagari, handwriting recognition, WSD/WS-Scan, USB OTG, WIA/TWAIN (those are Windows driver models), TIFF, cloud backup. A scanner-sent multi-page PDF currently renders its first page only.
+- 🟡 **OCR (v0.7.0):** ML Kit bundled models, unit-tested text assembly/searchable-PDF/Word output; real-page accuracy needs phone testing on English and Nepali/Hindi documents.
 - 📦 **Distribution:** GitHub APK with in-app updates. Not on Google Play yet.
 
 ## Troubleshooting
@@ -253,20 +276,28 @@ No. Scanning, editing and PDF creation happen on your phone. The only network tr
 Play release is planned later. For now the APK is published on GitHub Releases and the app updates itself from there.
 
 **Does it do OCR or searchable PDF?**
-Not yet. OCR is on the roadmap; today exports are image PDFs (plus JPEG/PNG).
+Yes — since v0.7.0. Extract Text reads English and Nepali/Hindi
+(Devanagari) on-device (bundled ML Kit models, offline), and exports
+editable text, TXT, searchable PDF and Word .docx with real text.
 
 **What Android version do I need?**
 Android 9 (API 28) or newer.
 
 ## Build from source
 
-Native Kotlin (Android Views), no Gradle — a small manual pipeline (`aapt2` + `kotlinc` + `d8`) driven by `build.py`. You need a JDK, the Android SDK (platform 35, build-tools) and Kotlin compiler on your machine, plus your own signing keystore for release builds.
+Native Kotlin (Android Views), built with **Gradle** since v0.7.0
+(AGP 8.7.3, Kotlin 2.0.21, Gradle 8.13 wrapper, JDK 17, SDK platform 35).
+Release signing reads `keys/key.properties` + `keys/xscanner-release.jks`
+(gitignored — use your own keystore; without them the release build is
+unsigned). The old manual `build.py` pipeline is kept as a fallback
+reference for the pre-OCR code; it cannot bundle the ML Kit native
+libraries, so Gradle is the release route.
 
 ```bash
 git clone https://github.com/arybishal/XscannerForMobile.git
 cd XscannerForMobile
-python3 build.py        # builds the APK into the project root
-bash tests/run_tests.sh # mock eSCL (21) + synthetic processing tests (89)
+./gradlew :app:assembleRelease :app:bundleRelease
+bash tests/run_tests.sh # mock eSCL (21) + synthetic (89) + OCR (27)
 ```
 
 The mock test suite covers capabilities/status parsing, jam/cover/empty states, ADF multi-page jobs, busy-retry, refused-settings messages, same-host job validation, XML hardening and immediate cancel — without needing a real scanner. The synthetic suite covers corner detection, warp, all 11 filters, signature/watermark flattening, long-image stitch layout, book split, folder/tag/sort/search logic, auto-capture stability and .docx zip/XML validity.
@@ -283,11 +314,15 @@ app/src/main/kotlin/com/bishalaryal/xscanner/
   CameraScan.kt     camera/gallery ingest, EXIF, corner view
   DocProcess.kt     edge detection, warp, 11 filters, library logic (pure Kotlin)
   Annotate.kt       sign/draw/erase/text/watermark views + flattening
-  Docx.kt           own OOXML (.docx) writer, image-based pages
+  Docx.kt           own OOXML (.docx) writer, OCR-text + picture pages
+  OcrEngine.kt      ML Kit bundled OCR (Latin + Devanagari), on-device
+  OcrText.kt        OCR text model, merge, edited-text round-trip (pure)
+  SearchablePdf.kt  own searchable-PDF writer, invisible text layer (pure)
   ShareProvider.kt  FileProvider-style sharing + camera capture target
 tests/              mock eSCL + synthetic camera-processing test suites
 docs/               screenshots and troubleshooting
-build.py            manual build pipeline
+build.py            legacy manual build pipeline (pre-OCR fallback)
+app/build.gradle.kts Gradle build, ML Kit deps, signing, R8
 ```
 
 Feature ideas for v0.6.0 (filters, annotation, folders/tags, long image, Word export, book/auto-capture) were inspired by what users expect from modern scanner apps in general; every implementation here is original Xscanner code under the MIT licence.
@@ -297,7 +332,7 @@ Feature ideas for v0.6.0 (filters, annotation, folders/tags, long image, Word ex
 Planned, in rough order — no dates promised:
 
 - Google Play release (targetSdk 36, AAB, privacy/Data safety, closed testing)
-- On-device OCR with searchable PDF (including Nepali/Hindi via Devanagari models)
+- More OCR scripts (beyond Latin + Devanagari) if size allows
 - Blank-page removal, manual duplex
 - More hardware testing across Canon, Brother and Epson models
 
