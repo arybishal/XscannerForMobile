@@ -1,3 +1,7 @@
+# LEGACY fallback (pre-v0.7.0 manual pipeline, version 0.6.0/22).
+# Since v0.7.0 the release build is Gradle (see app/build.gradle.kts):
+# this script cannot bundle the ML Kit OCR native libraries and will
+# not compile the OCR sources. Kept for reference/emergency only.
 import os, subprocess, zipfile, shutil, glob
 HOME=os.path.expanduser('~'); PROJ=f'{HOME}/workspace/xscanner-for-mobile'
 SDK=f'{HOME}/workspace/tools/android-sdk'; BT=f'{SDK}/build-tools/35.0.0'

@@ -57,11 +57,12 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.6.0"; const val REQ_IMPORT = 41
+    companion object { const val VERSION = "0.7.0"; const val REQ_IMPORT = 41
         const val REQ_SAF_PDF = 42; const val REQ_SAF_IMAGES = 43
         const val REQ_CAMERA = 44; const val REQ_GALLERY = 45
         const val REQ_FILES = 46; const val REQ_CAM_PERM = 47
-        const val REQ_SAF_DOCX = 48 }
+        const val REQ_SAF_DOCX = 48; const val REQ_OCR_GALLERY = 49
+        const val REQ_SAF_TXT = 50; const val REQ_SAF_SEARCHABLE = 51 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -163,7 +164,17 @@ class MainActivity : Activity() {
     // v0.5.0 Home tools grid + in-app camera.
     private var homeQuery = ""
     private var toolScreen = ""   // "" | all | pdf | extract
-    private var camMode = "Scan"  // Scan | ID Cards | Book | Sign | Smart Erase
+    private var camMode = "Scan"  // Scan | ID Cards | Book | Sign | Smart Erase | Extract Text
+    // OCR (v0.7.0): on-device ML Kit, Latin + Devanagari bundled models.
+    private var ocrLang = "English"  // English | Nepali · Hindi | Both
+    private var ocrText = ""         // editable result (page separators kept)
+    private var ocrPagesData: List<OcrText.Page> = emptyList()
+    private var ocrPageItems: List<PageItem> = emptyList()  // aligned pages
+    private var ocrRunning = false
+    private var ocrProgressText = ""
+    @Volatile private var ocrCancel = false
+    private var ocrIncludeImage = true  // Word export: picture after text
+    private var ocrError = ""
     private var autoCapture = false
     private var histQuery = ""; private var histFolder = ""
     private var histTag = ""; private var histSort = "Newest"
@@ -447,6 +458,10 @@ class MainActivity : Activity() {
             "download" in t || "install update" in t -> R.drawable.ic_download
             "check for update" in t -> R.drawable.ic_system_update
             "copy" in t -> R.drawable.ic_content_copy
+            "searchable" in t -> R.drawable.ic_picture_as_pdf
+            "word" in t || "docx" in t -> R.drawable.ic_description
+            "txt" in t || "text file" in t -> R.drawable.ic_text_snippet
+            "run ocr" in t || "extract text" in t -> R.drawable.ic_text_fields
             "rename" in t -> R.drawable.ic_edit
             "rotate left" in t -> R.drawable.ic_rotate_left
             "rotate right" in t -> R.drawable.ic_rotate_right
@@ -2025,7 +2040,7 @@ class MainActivity : Activity() {
                 { toolScreen = ""; openCameraMode("Sign") },
             Pair("Smart Erase", "Capture or import, then cover parts of the page") to
                 { toolScreen = ""; openCameraMode("Smart Erase") },
-            Pair("Extract Text", "OCR — coming in a later phase") to
+            Pair("Extract Text", "OCR — English + Nepali/Hindi, on-device") to
                 { toolScreen = "extract"; render() },
             Pair("PDF Tools", "Compress, split, extract, merge") to
                 { toolScreen = "pdf"; render() },
@@ -2048,20 +2063,402 @@ class MainActivity : Activity() {
         col.addView(btn("Back", false) { toolScreen = ""; render() })
     }
 
+    // ---------- Extract Text / OCR (v0.7.0) ----------
+    private fun ocrLangEnum(): OcrEngine.Lang = when (ocrLang) {
+        "Nepali · Hindi" -> OcrEngine.Lang.DEVANAGARI
+        "Both" -> OcrEngine.Lang.BOTH
+        else -> OcrEngine.Lang.LATIN
+    }
+
     private fun extractScreen(col: LinearLayout) {
         col.addView(screenTitle("Extract Text"))
-        col.addView(lede("OCR is planned for a later phase — it is not " +
-            "in this version yet, so there is nothing fake to tap here."))
-        col.addView(card().apply {
-            addView(titleRow(R.drawable.ic_text_fields, "What is coming"))
-            addView(bodyText("Copy text from a scan and searchable PDF, " +
-                "including Nepali (Devanagari). It needs an OCR engine " +
-                "decision first, so it ships separately.")
-                .apply { setPadding(0, dp(6), 0, 0) })
-            addView(btn("Scan a document instead") {
-                toolScreen = ""; openCameraMode("Scan") })
-        })
+        col.addView(lede("Copy text from your pages — English and " +
+            "Nepali · Hindi (Devanagari), recognised on this phone. " +
+            "Works offline; nothing is uploaded."))
+        col.addView(eyebrow("Language"))
+        col.addView(chipRow(listOf("English", "Nepali · Hindi", "Both"),
+            ocrLang) { ocrLang = it; render() })
+        col.addView(bodyText(when (ocrLang) {
+            "Nepali · Hindi" -> "Devanagari script — Nepali and Hindi pages."
+            "Both" -> "Runs both recognisers and merges the result. " +
+                "Best for mixed English + Nepali/Hindi pages; slower."
+            else -> "Latin script — English and similar languages."
+        }).apply { setPadding(dp(2), 0, dp(2), dp(4)) })
+
+        if (ocrRunning) {
+            col.addView(card().apply {
+                addView(ProgressBar(this@MainActivity).apply {
+                    indeterminateTintList = ColorStateList.valueOf(INK)
+                    layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+                        .apply { gravity = Gravity.CENTER_HORIZONTAL }
+                })
+                addView(tv(ocrProgressText.ifBlank { "Reading text…" },
+                    14f, MUTED).apply {
+                    gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) })
+                addView(btn("Cancel", false) {
+                    ocrCancel = true
+                    ocrProgressText = "Cancelling after this page…"
+                    render()
+                })
+            })
+        } else {
+            col.addView(card().apply {
+                addView(titleRow(R.drawable.ic_text_fields, "Read text from"))
+                addView(toolListRow("Current document",
+                    if (pages.isEmpty()) "No pages yet — scan or import first"
+                    else "All ${pages.size} page(s) in this document") {
+                    if (pages.isEmpty())
+                        toast("No pages yet — scan or import first")
+                    else runOcr(pages.toList())
+                })
+                addView(divider())
+                addView(toolListRow("Current page only",
+                    if (pages.isEmpty()) "No pages yet"
+                    else "Page ${selected.coerceIn(0, pages.lastIndex) + 1} " +
+                        "of ${pages.size}") {
+                    if (pages.isEmpty()) toast("No pages yet")
+                    else runOcr(listOf(
+                        pages[selected.coerceIn(0, pages.lastIndex)]))
+                })
+                addView(divider())
+                addView(toolListRow("Camera capture",
+                    "Photograph a page, then read its text") {
+                    openCameraMode("Extract Text")
+                })
+                addView(divider())
+                addView(toolListRow("Gallery image",
+                    "Pick a photo; it is added as a page, then read") {
+                    launchOcrGallery()
+                })
+            })
+        }
+
+        if (ocrError.isNotEmpty()) {
+            col.addView(card().apply {
+                addView(titleRow(R.drawable.ic_error, "Could not read text"))
+                addView(bodyText(ocrError).apply {
+                    setPadding(0, dp(6), 0, 0) })
+            })
+        }
+
+        if (ocrText.isNotEmpty() || ocrPagesData.isNotEmpty()) {
+            col.addView(eyebrow("Result — tap to correct any word"))
+            val countLabel = tv("", 12.5f, MUTED)
+            fun refreshCount() {
+                countLabel.text = "${OcrText.wordCount(ocrText)} words · " +
+                    "${OcrText.charCount(ocrText)} characters" +
+                    if (ocrPagesData.size > 1)
+                        " · ${ocrPagesData.size} pages" else ""
+            }
+            refreshCount()
+            col.addView(EditText(this).apply {
+                setText(ocrText)
+                hint = "Recognised text will appear here"
+                textSize = 15f; setTextColor(INK); setHintTextColor(MUTED)
+                gravity = Gravity.TOP or Gravity.START
+                inputType = InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                background = glassBg(CARD, 1f, 14, BORDER)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                minHeight = dp(220)
+                contentDescription = "Extracted text. Edit to correct it; " +
+                    "corrections are used in the searchable PDF and Word file."
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT)
+                addTextChangedListener(object : TextWatcher {
+                    override fun afterTextChanged(s: Editable?) {
+                        ocrText = s?.toString() ?: ""; refreshCount() }
+                    override fun beforeTextChanged(
+                        s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(
+                        s: CharSequence?, a: Int, b: Int, c: Int) {}
+                })
+            })
+            col.addView(countLabel.apply {
+                setPadding(dp(2), dp(6), dp(2), dp(2)) })
+            col.addView(bodyText("Corrections you type here are what " +
+                "Copy, Share, TXT, searchable PDF and Word use.")
+                .apply { setPadding(dp(2), 0, dp(2), dp(4)) })
+            col.addView(actionRow(
+                smallBtn("Copy text") { copyOcrText() },
+                smallBtn("Share text") { shareOcrText() }))
+            col.addView(actionRow(
+                smallBtn("Save TXT") { saveOcrTxt(false) },
+                smallBtn("Save TXT to folder…") { safSaveTxt() }))
+            col.addView(card().apply {
+                addView(titleRow(R.drawable.ic_picture_as_pdf,
+                    "Searchable PDF & Word"))
+                addView(bodyText("Searchable PDF looks like your scan, " +
+                    "but the words can be searched and copied. Word " +
+                    "gives editable text paragraphs.")
+                    .apply { setPadding(0, dp(6), 0, 0) })
+                addView(toggleRow("Include page picture in Word",
+                    "The scanned page after its text", ocrIncludeImage) {
+                    ocrIncludeImage = it; render() })
+                addView(btn("Save searchable PDF") {
+                    exportSearchablePdf(share = false) })
+                addView(btn("Share searchable PDF", false) {
+                    exportSearchablePdf(share = true) })
+                addView(btn("Save searchable PDF to folder…", false) {
+                    safSaveSearchable() })
+                addView(actionRow(
+                    smallBtn("Save Word .docx") { exportOcrDocx(false) },
+                    smallBtn("Share Word") { exportOcrDocx(true) }))
+            })
+        } else if (!ocrRunning && ocrError.isEmpty()) {
+            col.addView(card().apply {
+                addView(titleRow(R.drawable.ic_info, "How it works"))
+                addView(bodyText("Pick a source above. The result appears " +
+                    "here as editable text — fix any word, then copy it, " +
+                    "save a TXT, a searchable PDF or a Word file. " +
+                    "Clear, flat, well-lit pages read best; handwriting " +
+                    "is not supported.")
+                    .apply { setPadding(0, dp(6), 0, 0) })
+            })
+        }
         col.addView(btn("Back", false) { toolScreen = ""; render() })
+    }
+
+    /** Run OCR over [items] off the main thread, with progress + cancel. */
+    private fun runOcr(items: List<PageItem>) {
+        if (ocrRunning || items.isEmpty()) return
+        ocrRunning = true; ocrCancel = false; ocrError = ""
+        ocrProgressText = "Reading page 1 of ${items.size}…"
+        toolScreen = "extract"; screen = Screen.HOME; camStage = 0
+        render()
+        val lang = ocrLangEnum()
+        io.execute {
+            val results = mutableListOf<OcrText.Page>()
+            var failure: String? = null
+            var cancelled = false
+            for ((i, item) in items.withIndex()) {
+                if (ocrCancel) { cancelled = true; break }
+                runOnUiThread {
+                    ocrProgressText =
+                        "Reading page ${i + 1} of ${items.size}…"
+                    if (toolScreen == "extract") render()
+                }
+                val bmp = Store.renderPage(item, 3000, applyScale = false)
+                if (bmp == null) {
+                    results.add(OcrText.Page(emptyList())); continue
+                }
+                try {
+                    results.add(OcrEngine.recognize(bmp, lang))
+                } catch (e: Throwable) {
+                    failure = e.message ?: "Text recognition failed."
+                    break
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+            runOnUiThread {
+                ocrRunning = false
+                when {
+                    cancelled -> {
+                        ocrProgressText = ""
+                        showBanner("Text reading cancelled. " +
+                            "Your pages are unchanged.")
+                    }
+                    failure != null -> {
+                        ocrError = failure!!
+                        render()
+                    }
+                    results.all { it.isBlank } -> {
+                        ocrPagesData = results
+                        ocrPageItems = items
+                        ocrText = ""
+                        ocrError = "No text was found on " +
+                            (if (items.size == 1) "this page" else "these pages") +
+                            ". Try the other language, a flatter page, " +
+                            "or better light — then run it again."
+                        render()
+                    }
+                    else -> {
+                        ocrPagesData = results
+                        ocrPageItems = items
+                        ocrText = OcrText.assemble(results)
+                        ocrError = ""
+                        val blank = results.count { it.isBlank }
+                        render()
+                        toast("Text ready — ${OcrText.wordCount(ocrText)} words" +
+                            if (blank > 0) " ($blank page(s) had no text)"
+                            else "")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchOcrGallery() {
+        if (busy || ocrRunning) return
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= 30) {
+                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
+                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 1)
+                }
+            } else Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "image/*"; addCategory(Intent.CATEGORY_OPENABLE)
+            }
+            startActivityForResult(intent, REQ_OCR_GALLERY)
+        } catch (e: Exception) {
+            try {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .apply {
+                        type = "image/*"
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                    }, REQ_OCR_GALLERY)
+            } catch (e2: Exception) {
+                showBanner("No photo picker available: ${e2.message}", true)
+            }
+        }
+    }
+
+    private fun copyOcrText() {
+        if (ocrText.isBlank()) { toast("No text yet — run Extract Text first"); return }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE)
+            as android.content.ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("Xscanner text", ocrText))
+        toast("Text copied")
+    }
+
+    private fun shareOcrText() {
+        if (ocrText.isBlank()) { toast("No text yet — run Extract Text first"); return }
+        try {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND)
+                .apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, exportBase())
+                    putExtra(Intent.EXTRA_TEXT, ocrText)
+                }, "Share extracted text"))
+        } catch (e: Exception) { toast("Share failed: ${e.message}") }
+    }
+
+    private fun saveOcrTxt(share: Boolean) {
+        if (ocrText.isBlank()) { toast("No text yet — run Extract Text first"); return }
+        if (busy) return
+        busy = true; busyText = "Saving text file…"; render()
+        val text = ocrText
+        io.execute {
+            try {
+                val file = Store.exportTxt(this, text, exportBase())
+                Store.addHistory(this, Store.HistoryEntry(
+                    System.currentTimeMillis(), "OCR text",
+                    ocrPagesData.size.coerceAtLeast(1), "TXT",
+                    file.absolutePath, exportBase()))
+                if (share) runOnUiThread {
+                    busy = false; render(); shareFile(file, "text/plain") }
+                else {
+                    val where = Store.saveToDownloads(this, file, "text/plain")
+                    runOnUiThread { busy = false
+                        showBanner("Text saved to $where " +
+                            "(${Store.humanSize(file.length())})") }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false
+                    showBanner("Save failed: ${e.message}", true) }
+            }
+        }
+    }
+
+    private fun safSaveTxt() {
+        if (ocrText.isBlank()) { toast("No text yet — run Extract Text first"); return }
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .apply {
+                    type = "text/plain"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    putExtra(Intent.EXTRA_TITLE, exportBase() + ".txt")
+                }, REQ_SAF_TXT)
+        } catch (e: Exception) {
+            showBanner("No file picker available: ${e.message}", true) }
+    }
+
+    /** OCR pages with the user's corrections applied (change-text path). */
+    private fun correctedOcrPages(): List<OcrText.Page> =
+        OcrText.applyEditedText(ocrPagesData, ocrText)
+
+    private fun exportSearchablePdf(share: Boolean) {
+        if (ocrPageItems.isEmpty()) {
+            toast("Run Extract Text first — the searchable PDF needs its text")
+            return
+        }
+        if (busy) return
+        busy = true; busyText = "Building searchable PDF…"; render()
+        val items = ocrPageItems; val corrected = correctedOcrPages()
+        io.execute {
+            try {
+                val file = Store.exportSearchablePdf(
+                    this, items, corrected, exportBase(), exportQuality)
+                Store.addHistory(this, Store.HistoryEntry(
+                    System.currentTimeMillis(), "Searchable PDF",
+                    items.size, "PDF", file.absolutePath,
+                    exportBase() + "_searchable"))
+                if (share) runOnUiThread {
+                    busy = false; render()
+                    shareFile(file, "application/pdf") }
+                else {
+                    val where = Store.saveToDownloads(
+                        this, file, "application/pdf")
+                    runOnUiThread { busy = false
+                        showBanner("Searchable PDF saved to $where " +
+                            "(${Store.humanSize(file.length())})") }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false
+                    showBanner("Searchable PDF failed: ${e.message}", true) }
+            }
+        }
+    }
+
+    private fun safSaveSearchable() {
+        if (ocrPageItems.isEmpty()) {
+            toast("Run Extract Text first — the searchable PDF needs its text")
+            return
+        }
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .apply {
+                    type = "application/pdf"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    putExtra(Intent.EXTRA_TITLE,
+                        exportBase() + "_searchable.pdf")
+                }, REQ_SAF_SEARCHABLE)
+        } catch (e: Exception) {
+            showBanner("No file picker available: ${e.message}", true) }
+    }
+
+    private fun exportOcrDocx(share: Boolean) {
+        if (ocrText.isBlank()) {
+            toast("Run Extract Text first — Word needs its text"); return }
+        if (busy) return
+        busy = true; busyText = "Building Word file…"; render()
+        val items = ocrPageItems
+        val texts = OcrText.splitEdited(ocrText,
+            ocrPagesData.size.coerceAtLeast(1))
+        val include = ocrIncludeImage
+        io.execute {
+            try {
+                val file = Store.exportDocxText(this, items, texts,
+                    exportBase(), exportQuality, include)
+                Store.addHistory(this, Store.HistoryEntry(
+                    System.currentTimeMillis(), "Word (OCR text)",
+                    texts.size, "DOCX", file.absolutePath, exportBase()))
+                if (share) runOnUiThread {
+                    busy = false; render(); shareFile(file, docxMime) }
+                else {
+                    val where = Store.saveToDownloads(this, file, docxMime)
+                    runOnUiThread { busy = false
+                        showBanner("Word file with editable OCR text " +
+                            "saved to $where (${Store.humanSize(file.length())})") }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false
+                    showBanner("Word export failed: ${e.message}", true) }
+            }
+        }
     }
 
     private fun pdfToolsScreen(col: LinearLayout) {
@@ -2107,8 +2504,26 @@ class MainActivity : Activity() {
                 if (pages.isEmpty()) toast("No pages yet")
                 else { toolScreen = ""; savePagesToGallery(false) } })
             addView(divider())
-            addView(toolListRow("Word .docx (image-based)",
-                "Pages as pictures in a Word file, no OCR text") {
+            addView(toolListRow("Searchable PDF",
+                "Scan picture + invisible OCR text you can search/copy") {
+                if (pages.isEmpty()) toast("No pages yet")
+                else if (ocrPageItems.isEmpty()) {
+                    toolScreen = "extract"
+                    toast("Run Extract Text first, then save the searchable PDF")
+                    render()
+                } else exportSearchablePdf(share = false) })
+            addView(divider())
+            addView(toolListRow("Word .docx (OCR text)",
+                "Editable text paragraphs from Extract Text") {
+                if (pages.isEmpty()) toast("No pages yet")
+                else if (ocrText.isBlank()) {
+                    toolScreen = "extract"
+                    toast("Run Extract Text first, then save Word")
+                    render()
+                } else exportOcrDocx(false) })
+            addView(divider())
+            addView(toolListRow("Word .docx (pictures only)",
+                "Pages as pictures in a Word file, no text layer") {
                 if (pages.isEmpty()) toast("No pages yet")
                 else { toolScreen = ""; exportDocx(false) } })
             addView(divider())
@@ -2980,7 +3395,7 @@ class MainActivity : Activity() {
                         file.inputStream().use { it.copyTo(out) } }
                         ?: throw Exception("Could not write to the chosen file")
                     runOnUiThread { busy = false
-                        showBanner("Word file (image-based, no OCR text) " +
+                        showBanner("Word file (pictures only, no text layer) " +
                             "saved to your chosen folder") }
                 } catch (e: Throwable) {
                     runOnUiThread { busy = false
@@ -3019,6 +3434,80 @@ class MainActivity : Activity() {
                 } catch (e: Throwable) {
                     runOnUiThread { busy = false; showBanner("Save failed: ${e.message}", true) }
                 }
+            }
+            return
+        }
+        if (requestCode == REQ_SAF_TXT && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            busy = true; busyText = "Saving text file…"; render()
+            val text = ocrText
+            io.execute {
+                try {
+                    val file = Store.exportTxt(this, text, exportBase())
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { it.copyTo(out) } }
+                        ?: throw Exception("Could not write to the chosen file")
+                    runOnUiThread { busy = false
+                        showBanner("Text saved to your chosen folder " +
+                            "(${Store.humanSize(file.length())})") }
+                } catch (e: Throwable) {
+                    runOnUiThread { busy = false
+                        showBanner("Save failed: ${e.message}", true) }
+                }
+            }
+            return
+        }
+        if (requestCode == REQ_SAF_SEARCHABLE && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            busy = true; busyText = "Building searchable PDF…"; render()
+            val items = ocrPageItems; val corrected = correctedOcrPages()
+            io.execute {
+                try {
+                    val file = Store.exportSearchablePdf(
+                        this, items, corrected, exportBase(), exportQuality)
+                    Store.addHistory(this, Store.HistoryEntry(
+                        System.currentTimeMillis(), "Searchable PDF",
+                        items.size, "PDF", file.absolutePath,
+                        exportBase() + "_searchable"))
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { it.copyTo(out) } }
+                        ?: throw Exception("Could not write to the chosen file")
+                    runOnUiThread { busy = false
+                        showBanner("Searchable PDF saved to your chosen " +
+                            "folder (${Store.humanSize(file.length())})") }
+                } catch (e: Throwable) {
+                    runOnUiThread { busy = false
+                        showBanner("Save failed: ${e.message}", true) }
+                }
+            }
+            return
+        }
+        if (requestCode == REQ_OCR_GALLERY) {
+            if (resultCode == RESULT_OK) {
+                val uri = data?.data
+                    ?: data?.clipData?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.uri
+                if (uri == null) {
+                    showBanner("No photo was picked.", true); return
+                }
+                busy = true; busyText = "Importing photo…"; render()
+                io.execute {
+                    val page = Store.addImported(this, uri)
+                    runOnUiThread {
+                        busy = false
+                        if (page == null) {
+                            toolScreen = "extract"
+                            showBanner("That image could not be imported. " +
+                                "Try another photo.", true)
+                        } else {
+                            pages.add(page); selected = pages.lastIndex
+                            Store.saveSession(this, pages)
+                            runOcr(listOf(page))
+                        }
+                    }
+                }
+            } else {
+                toolScreen = "extract"; render()
             }
             return
         }
@@ -3092,7 +3581,8 @@ class MainActivity : Activity() {
         if (busy) return
         camMode = mode; camBatchAdded = 0
         lastQuad = null; stableFrames = 0; countdown = 0
-        if (mode == "ID Cards" || mode == "Sign" || mode == "Smart Erase") {
+        if (mode == "ID Cards" || mode == "Sign" || mode == "Smart Erase" ||
+            mode == "Extract Text") {
             idFrontPage = null; batchMode = false }
         hdOn = exportQuality == "High"
         if (checkSelfPermission(Manifest.permission.CAMERA) ==
@@ -3378,19 +3868,15 @@ class MainActivity : Activity() {
                             contentDescription = mode +
                                 if (sel) ", selected" else ""
                             setOnClickListener {
-                                when (mode) {
-                                    "Extract Text" -> toast(
-                                        "Extract Text (OCR) is coming in a later phase")
-                                    else -> {
-                                        if (camMode != mode) {
-                                            camMode = mode
-                                            lastQuad = null; stableFrames = 0
-                                            cancelCountdown()
-                                            if (mode == "ID Cards" || mode == "Sign" ||
-                                                mode == "Smart Erase") {
-                                                idFrontPage = null; batchMode = false }
-                                            refreshCameraChrome() } }
-                                } }
+                                if (camMode != mode) {
+                                    camMode = mode
+                                    lastQuad = null; stableFrames = 0
+                                    cancelCountdown()
+                                    if (mode == "ID Cards" || mode == "Sign" ||
+                                        mode == "Smart Erase" ||
+                                        mode == "Extract Text") {
+                                        idFrontPage = null; batchMode = false }
+                                    refreshCameraChrome() } }
                         }
                     camModeRefs[mode] = modeTv; addView(modeTv)
                 }
@@ -3440,6 +3926,7 @@ class MainActivity : Activity() {
         camMode == "Book" -> "Book — line the spine up with the centre guide"
         camMode == "Sign" -> "Sign — capture the page, then place your signature"
         camMode == "Smart Erase" -> "Smart Erase — capture, then cover what you remove"
+        camMode == "Extract Text" -> "Extract Text — capture a page to read its text"
         autoCapture -> "Auto-capture on — hold steady over the page"
         batchMode -> "Batch — keep capturing, then Done"
         else -> "Fit the page in frame, then tap the shutter" }
@@ -3798,6 +4285,26 @@ class MainActivity : Activity() {
         autoCooldownUntil = System.currentTimeMillis() + 3000L
         if (camMode == "ID Cards") { handleIdCapture(file); return }
         if (camMode == "Book") { handleBookCapture(file); return }
+        if (camMode == "Extract Text") {
+            toast("Processing page…")
+            io.execute {
+                val page = CameraScan.processAutoToPage(this, file,
+                    camFilter, exportQuality, camPageSize, "Camera")
+                runOnUiThread {
+                    file.delete()
+                    if (page == null) {
+                        toast("Page could not be processed")
+                        if (camStage == 4) refreshCameraChrome()
+                        return@runOnUiThread }
+                    pages.add(page); selected = pages.lastIndex
+                    camBatchAdded++
+                    Store.saveSession(this, pages)
+                    closeCamera2(); camStage = 0
+                    runOcr(listOf(page))
+                }
+            }
+            return
+        }
         if (camMode == "Sign" || camMode == "Smart Erase") {
             val tool = if (camMode == "Sign") "Sign" else "Erase"
             toast("Processing page…")
@@ -4469,6 +4976,20 @@ class MainActivity : Activity() {
                 smallBtn("Watermark") { openWatermark() },
                 smallBtn("Filter") { openPageFilter() }))
         })
+        // Extract text (OCR) entry points for this page / document.
+        col.addView(card().apply {
+            addView(titleRow(R.drawable.ic_text_fields, "Extract text (OCR)"))
+            addView(bodyText("Read English or Nepali/Hindi text on " +
+                "this phone, correct it, then copy, save TXT, searchable " +
+                "PDF or Word.").apply { setPadding(0, dp(4), 0, 0) })
+            addView(actionRow(
+                smallBtn("Extract this page") {
+                    runOcr(listOf(pages[selected.coerceIn(0, pages.lastIndex)])) },
+                smallBtn("Extract whole document") { runOcr(pages.toList()) }))
+            if (ocrText.isNotBlank())
+                addView(btn("Open last result", false) {
+                    toolScreen = "extract"; screen = Screen.HOME; render() })
+        })
         // Save / export: one place, PDF first.
         col.addView(card().apply {
             addView(titleRow(R.drawable.ic_save, "Save / export ${pages.size} page(s)"))
@@ -4506,13 +5027,38 @@ class MainActivity : Activity() {
                 "storage permission needed).")
                 .apply { setPadding(0, dp(8), 0, 0) })
             addView(actionRow(
-                smallBtn("Word .docx") { exportDocx(share = false) },
-                smallBtn("Share Word") { exportDocx(share = true) }))
-            addView(btn("Save Word to a folder\u2026", false) { safSaveDocx() })
-            addView(bodyText("Word export is image-based: each page is a " +
-                "picture in the .docx, with no OCR text (Extract Text is " +
-                "still coming in a later phase).")
+                smallBtn("Word .docx (OCR text)") {
+                    if (ocrText.isBlank()) {
+                        toolScreen = "extract"; screen = Screen.HOME
+                        toast("Run Extract Text first, then save Word")
+                        render()
+                    } else exportOcrDocx(false) },
+                smallBtn("Share Word (OCR text)") {
+                    if (ocrText.isBlank()) {
+                        toolScreen = "extract"; screen = Screen.HOME
+                        toast("Run Extract Text first, then share Word")
+                        render()
+                    } else exportOcrDocx(true) }))
+            addView(actionRow(
+                smallBtn("Word (pictures only)") { exportDocx(share = false) },
+                smallBtn("Save Word to folder…") { safSaveDocx() }))
+            addView(bodyText("Word (OCR text) contains editable paragraphs " +
+                "from Extract Text, corrections included. Word (pictures " +
+                "only) puts each page as a picture, with no text layer.")
                 .apply { setPadding(0, dp(8), 0, 0) })
+            addView(actionRow(
+                smallBtn("Searchable PDF") {
+                    if (ocrPageItems.isEmpty()) {
+                        toolScreen = "extract"; screen = Screen.HOME
+                        toast("Run Extract Text first, then save the searchable PDF")
+                        render()
+                    } else exportSearchablePdf(share = false) },
+                smallBtn("Share searchable PDF") {
+                    if (ocrPageItems.isEmpty()) {
+                        toolScreen = "extract"; screen = Screen.HOME
+                        toast("Run Extract Text first, then share the searchable PDF")
+                        render()
+                    } else exportSearchablePdf(share = true) }))
             addView(btn("Clear document", false) {
                 GlassAlertBuilder()
                     .setTitle("Clear all pages?")
@@ -5299,7 +5845,7 @@ class MainActivity : Activity() {
                 else {
                     val where = Store.saveToDownloads(this, file, docxMime)
                     runOnUiThread { busy = false
-                        showBanner("Word file (image-based, no OCR text) " +
+                        showBanner("Word file (pictures only, no text layer) " +
                             "saved to $where (${Store.humanSize(file.length())})") }
                 }
             } catch (e: Throwable) {
@@ -5655,7 +6201,8 @@ class MainActivity : Activity() {
             addView(bodyText("• Works with network scanners that expose eSCL / AirScan / Mopria Scan.\n" +
                 "• Support depends on model and firmware; no brand is universally guaranteed.\n" +
                 "• USB-only scanners and Windows WIA/TWAIN drivers do not work directly on Android.\n" +
-                "• OCR and searchable PDF are planned for a later phase, not in this version.")
+                "• OCR reads English and Nepali/Hindi (Devanagari) on-device; " +
+                "other scripts and handwriting are not supported yet.")
                 .apply { setPadding(0, dp(6), 0, 0) })
         })
         col.addView(card().apply {
@@ -5663,7 +6210,10 @@ class MainActivity : Activity() {
             addView(bodyText("Kotlin standard library — Apache License 2.0.\n" +
                 "Android platform APIs — Apache License 2.0.\n" +
                 "Google Material Icons — Apache License 2.0.\n" +
-                "No paid SDKs, no vendor scanner SDKs, no cloud OCR.\n" +
+                "Google ML Kit Text Recognition (bundled Latin + Devanagari " +
+                "models) — Google ML Kit Terms of Service; runs on-device, " +
+                "no cloud OCR, no account.\n" +
+                "No paid SDKs and no vendor scanner SDKs.\n" +
                 "eSCL is implemented from the public protocol behavior of user-owned devices.")
                 .apply { setPadding(0, dp(6), 0, 0) })
         })
@@ -5728,8 +6278,13 @@ class MainActivity : Activity() {
             "11 filters clean pages (Magic/No Shadow for shadows, " +
             "B&W smallest for text). Auto-capture fires when the " +
             "page is steady; Book mode splits an open book into two " +
-            "pages; Sign and Smart Erase annotate after capture. " +
-            "Extract Text (OCR) is still coming in a later phase.\n\n" +
+            "pages; Sign and Smart Erase annotate after capture.\n\n" +
+            "EXTRACT TEXT (OCR)\n" +
+            "Home > Extract Text, or Pages > Extract text. Pick English, " +
+            "Nepali/Hindi, or Both for mixed pages. Correct any word in " +
+            "the result box — Copy, TXT, searchable PDF and Word all use " +
+            "your corrected text. Flat, well-lit pages read best; " +
+            "handwriting is not supported.\n\n" +
             "STILL STUCK?\n" +
             "Settings > Scanner diagnostic: copy or share the log. " +
             "It may contain your scanner IP and serial number."

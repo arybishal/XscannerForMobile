@@ -611,6 +611,57 @@ object Store {
         return file
     }
 
+    /** JPEG bytes + size for one rendered page (OCR exports). */
+    private fun pageJpeg(p: PageItem, quality: String): Docx.PageImage? {
+        val bmp = renderPage(p, qualityMaxDim(quality)) ?: return null
+        return try {
+            val bos = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, qualityJpeg(quality), bos)
+            Docx.PageImage(bos.toByteArray(), bmp.width, bmp.height)
+        } finally { bmp.recycle() }
+    }
+
+    /**
+     * Searchable PDF: page pictures + invisible OCR text layer
+     * (SearchablePdf). [ocrPages] must align with [pages]; pages with
+     * no OCR lines still export as a plain picture page.
+     */
+    fun exportSearchablePdf(ctx: Context, pages: List<PageItem>,
+                            ocrPages: List<OcrText.Page>, base: String,
+                            quality: String = "Balanced"): File {
+        val images = pages.mapIndexed { i, p ->
+            val img = pageJpeg(p, quality)
+                ?: throw Exception("Page ${i + 1} could not be rendered")
+            SearchablePdf.PageImage(img.jpeg, img.widthPx, img.heightPx,
+                ocrPages.getOrNull(i)?.lines ?: emptyList())
+        }
+        require(images.isNotEmpty()) { "No pages" }
+        val file = File(exportDir(ctx), base + "_searchable.pdf")
+        file.writeBytes(SearchablePdf.build(images, base))
+        return file
+    }
+
+    /** Word .docx with real OCR text paragraphs (+ optional pictures). */
+    fun exportDocxText(ctx: Context, pages: List<PageItem>,
+                       pageTexts: List<String>, base: String,
+                       quality: String = "Balanced",
+                       includeImages: Boolean = true): File {
+        require(pageTexts.isNotEmpty()) { "No OCR text yet" }
+        val images: List<Docx.PageImage?> = if (includeImages)
+            pages.map { pageJpeg(it, quality) } else emptyList()
+        val file = File(exportDir(ctx), base + ".docx")
+        file.writeBytes(Docx.buildWithText(base, pageTexts, images,
+            includeImages))
+        return file
+    }
+
+    /** Plain-text OCR result as a .txt file in the export dir. */
+    fun exportTxt(ctx: Context, text: String, base: String): File {
+        val file = File(exportDir(ctx), base + ".txt")
+        file.writeText(text, Charsets.UTF_8)
+        return file
+    }
+
     /** Safe editable filename: strip path/illegal chars, keep it short. */
     fun safeFileName(raw: String, fallback: String): String {
         val clean = raw.trim().replace(Regex("[\\/:*?\"<>|]"), "_")

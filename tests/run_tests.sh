@@ -13,6 +13,11 @@ java -Dhttp.proxyHost= -Dhttps.proxyHost= -Dhttp.nonProxyHosts="127.0.0.1|localh
   com.bishalaryal.xscanner.MockEsclTest
 "$KOTLINC" -classpath "$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
   -d "$OUT" app/src/main/kotlin/com/bishalaryal/xscanner/DocProcess.kt \
-  app/src/main/kotlin/com/bishalaryal/xscanner/Docx.kt tests/DocProcessTest.kt
+  app/src/main/kotlin/com/bishalaryal/xscanner/Docx.kt \
+  app/src/main/kotlin/com/bishalaryal/xscanner/OcrText.kt \
+  app/src/main/kotlin/com/bishalaryal/xscanner/SearchablePdf.kt \
+  tests/DocProcessTest.kt tests/OcrTest.kt
 java -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
   com.bishalaryal.xscanner.DocProcessTest
+java -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
+  com.bishalaryal.xscanner.OcrTest
