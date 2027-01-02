@@ -435,6 +435,25 @@ object DocProcess {
      * EXIF orientation -> (rotation degrees clockwise, flip horizontal).
      * Values are android.media.ExifInterface ORIENTATION_* constants.
      */
+    /** Home search: case-insensitive substring, blank query matches all. */
+    fun matchesQuery(name: String, query: String): Boolean {
+        val q = query.trim().lowercase()
+        return q.isEmpty() || name.lowercase().contains(q)
+    }
+    /** ID-card compose layout on an A4 portrait canvas: front rect
+     *  then back rect as [l,t,r,b] fractions, card aspect 85.6x54. */
+    fun idCardLayout(): List<FloatArray> {
+        val cardAspect = 85.6f / 54f
+        val w = 0.86f; val h = w / cardAspect * (210f / 297f)
+        val l = (1f - w) / 2f
+        return listOf(
+            floatArrayOf(l, 0.08f, l + w, 0.08f + h),
+            floatArrayOf(l, 0.16f + h, l + w, 0.16f + 2 * h))
+    }
+    /** Cap imported PDF pages so a huge file cannot flood the session. */
+    fun pdfImportCount(total: Int, cap: Int = 50): Int =
+        total.coerceIn(0, cap)
+
     fun exifTransform(orientation: Int): Pair<Int, Boolean> = when (orientation) {
         2 -> 0 to true        // FLIP_HORIZONTAL
         3 -> 180 to false     // ROTATE_180

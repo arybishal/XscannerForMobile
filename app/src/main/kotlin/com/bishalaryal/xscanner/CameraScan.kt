@@ -146,6 +146,44 @@ object CameraScan {
      * the page aspect, apply the filter, save as a session page JPEG
      * (atomic write). Quality controls stored resolution + JPEG quality.
      */
+    /** Auto page (batch / ID mode): detect corners, warp, filter. */
+    fun processAutoToPage(ctx: Context, src: File, filter: String,
+                          quality: String, pageSize: String,
+                          source: String): PageItem? {
+        val preview = decodeOriented(ctx, src, null, 1400)
+        val corners = preview?.let { detectCorners(it) }
+            ?: DocProcess.defaultCorners()
+        preview?.recycle()
+        return processToPage(ctx, src, corners, filter, quality, pageSize, source)
+    }
+
+    /** Compose ID front+back page files onto one A4 portrait page. */
+    fun composeIdCard(ctx: Context, front: PageItem, back: PageItem,
+                      quality: String): PageItem? {
+        val fb = Store.renderPage(front, 1600) ?: return null
+        val bb = Store.renderPage(back, 1600) ?: run { fb.recycle(); return null }
+        return try {
+            val w = 1654; val h = 2339  // A4 at 200dpi
+            val canvasBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(canvasBmp); canvas.drawColor(Color.WHITE)
+            val rects = DocProcess.idCardLayout()
+            listOf(fb, bb).forEachIndexed { i, bmp ->
+                val r = rects[i]
+                val dst = android.graphics.RectF(r[0] * w, r[1] * h, r[2] * w, r[3] * h)
+                canvas.drawBitmap(bmp, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
+                val border = Paint().apply { color = Color.parseColor("#D8D8DC")
+                    style = Paint.Style.STROKE; strokeWidth = 2f }
+                canvas.drawRect(dst, border)
+            }
+            val label = Paint().apply { color = Color.parseColor("#6E6E73")
+                textSize = 34f; isAntiAlias = true }
+            canvas.drawText("Front", rects[0][0] * w, rects[0][1] * h - 18f, label)
+            canvas.drawText("Back", rects[1][0] * w, rects[1][1] * h - 18f, label)
+            Store.addBitmapPage(ctx, canvasBmp, quality, "Camera")
+                .also { canvasBmp.recycle() }
+        } catch (_: Throwable) { null } finally { fb.recycle(); bb.recycle() }
+    }
+
     fun processToPage(ctx: Context, src: File, corners: FloatArray,
                       filter: String, quality: String, pageSize: String,
                       source: String): PageItem? {

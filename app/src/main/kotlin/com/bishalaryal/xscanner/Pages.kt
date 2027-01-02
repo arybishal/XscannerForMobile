@@ -140,6 +140,38 @@ object Store {
         return PageItem(id, outFile.absolutePath, source = source)
     }
 
+    /** Import every page (capped) of a picked PDF as session pages. */
+    fun importPdfPages(ctx: Context, uri: Uri, cap: Int = 50): List<PageItem> {
+        val tmp = File(sessionDir(ctx), "tmp_import_${System.currentTimeMillis()}.pdf")
+        return try {
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tmp).use { input.copyTo(it) } } ?: return emptyList()
+            if (tmp.length() == 0L) return emptyList()
+            val fd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
+            val renderer = PdfRenderer(fd)
+            try {
+                val count = DocProcess.pdfImportCount(renderer.pageCount, cap)
+                val out = mutableListOf<PageItem>()
+                for (i in 0 until count) {
+                    val page = renderer.openPage(i)
+                    try {
+                        val scale = min(2000f / max(1, page.width),
+                            2800f / max(1, page.height))
+                        val w = (page.width * scale).toInt().coerceIn(1, 2000)
+                        val h = (page.height * scale).toInt().coerceIn(1, 2800)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.WHITE)
+                        page.render(bmp, null, null,
+                            PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        out.add(addBitmapPage(ctx, bmp, "Balanced", "Import"))
+                        bmp.recycle()
+                    } finally { page.close() }
+                }
+                out
+            } finally { renderer.close(); fd.close() }
+        } catch (_: Throwable) { emptyList() } finally { tmp.delete() }
+    }
+
     fun addImported(ctx: Context, uri: Uri): PageItem? {
         // EXIF rotation baked in (camera photos are often stored sideways),
         // sampled decode so a full-res photo cannot OOM the app.

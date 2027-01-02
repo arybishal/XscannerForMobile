@@ -137,6 +137,22 @@ object DocProcessTest {
         check("homography identity-ish",
             DocProcess.homography(ordered, ordered) != null)
 
+        // 9. v0.5.0: Home search, ID-card layout, PDF import cap.
+        check("search blank matches", DocProcess.matchesQuery("Scan 1", ""))
+        check("search substring ci", DocProcess.matchesQuery("HP Scan", "hp"))
+        check("search no match", !DocProcess.matchesQuery("HP Scan", "xyz"))
+        val layout = DocProcess.idCardLayout()
+        check("id layout two rects", layout.size == 2)
+        check("id layout in bounds", layout.all {
+            it[0] >= 0f && it[1] >= 0f && it[2] <= 1f && it[3] <= 1f && it[2] > it[0] })
+        check("id back below front", layout[1][1] > layout[0][3])
+        val cardAspect = (layout[0][2] - layout[0][0]) * 210f /
+            ((layout[0][3] - layout[0][1]) * 297f)
+        check("id card aspect", kotlin.math.abs(cardAspect - 85.6f / 54f) < 0.05f,
+            "$cardAspect")
+        check("pdf import cap", DocProcess.pdfImportCount(120) == 50 &&
+            DocProcess.pdfImportCount(3) == 3 && DocProcess.pdfImportCount(0) == 0)
+
         println("DocProcess tests: $passed passed, $failed failed")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
