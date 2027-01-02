@@ -155,7 +155,7 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 
 - Clean professional UI in **light, dark and system** themes, subtle Liquid Glass on the navigation bar and dialogs (can be switched off).
 - **History** with thumbnail, date, page count and size; rename, delete and share per document. **Organise**: folders (create/rename/delete, file documents, Unfiled), **tags** per document, filter by folder/tag, **sort** by date/name/size/pages, and search across name, tags and folder. Old history migrates safely (Unfiled, no tags).
-- **In-app updater**: background check on open (never blocks, works offline), fixed-size update card with the feature list, in-app download with checksum/package/version verification, then install.
+- **In-app updater**: background check on open (never blocks, works offline), fixed-size update card with the feature list, in-app download with checksum/package/version verification (same package, higher versionCode and newer versionName — the installed version is read from Android at runtime, never hardcoded), then install.
 - **Diagnostic log** you can copy or share when reporting a scanner problem.
 - TalkBack labels, 48 dp touch targets, English UI, no ads, no account, no analytics.
 

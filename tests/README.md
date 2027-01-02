@@ -10,6 +10,8 @@ Location validation, DOCTYPE rejection, immediate cancel + DELETE,
 
 `tests/DocProcessTest.kt` — synthetic-image tests: tilted-document corner detection, flat-image fallback, perspective warp, all 11 filters (incl. shadow gradient, speckle cleanup), EXIF mapping, quality/page-size dims, signature/watermark composite flattening, long-image stitch layout, book split, folder/tag/sort/search logic, auto-capture quad stability, and .docx zip parts + XML well-formedness (89 checks).
 
+`tests/UpdaterTest.kt` — updater regression tests (v0.7.2 loop fix): version comparison (equal is not newer, 0.10 > 0.9), exact release-asset picking, and the pre-install archive gate (same package + higher versionCode + newer versionName). The installed version itself is read from PackageManager at runtime, never hardcoded.
+
 Not covered (needs hardware/phone): real scanner firmware quirks
 (only HP Color LaserJet MFP M283fdw proven), Android UI/Bitmap paths,
 SAF/print intents, TalkBack, large-font layout.

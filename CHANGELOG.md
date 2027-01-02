@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.7.2 — Updater loop fix (2 Jan 2027)
+
+- Fixed the endless "update available" loop: v0.7.1 still carried a
+  hardcoded in-app version string ("0.7.0") that was never bumped, so
+  the installed app always believed it was v0.7.0 and kept offering
+  the same update after installing it. The app now reads its real
+  versionName/versionCode from Android (PackageManager) at runtime —
+  there is no second copy of the version in the code to go stale.
+- Updater hardening: the downloaded APK must now be the same package
+  AND a strictly higher versionCode AND a newer versionName before
+  the installer opens (equal version is rejected); any stale cached
+  update file is deleted before downloading; update checks and
+  downloads send no-cache headers. Checksum and GitHub-host checks
+  unchanged.
+- Regression tests for version comparison (equal is not newer,
+  0.10 > 0.9), exact release-asset picking, and the pre-install
+  archive gate.
+- If you are on v0.7.1: its update card will offer v0.7.2 — install
+  it once (from the card or manually) and the loop stops for good.
+
 ## v0.7.1 — Crop crash + jitter fix (2 Jan 2027)
 
 - Fixed app closing after crop/resize on Pages: crop drag no longer

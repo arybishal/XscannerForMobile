@@ -21,3 +21,8 @@ java -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
   com.bishalaryal.xscanner.DocProcessTest
 java -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
   com.bishalaryal.xscanner.OcrTest
+"$KOTLINC" -classpath "$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
+  -d "$OUT" app/src/main/kotlin/com/bishalaryal/xscanner/Updater.kt \
+  tests/UpdaterTest.kt
+java -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
+  com.bishalaryal.xscanner.UpdaterTest

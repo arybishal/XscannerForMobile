@@ -24,8 +24,8 @@ android {
         applicationId = "com.bishalaryal.xscanner"
         minSdk = 28
         targetSdk = 35
-        versionCode = 24
-        versionName = "0.7.1"
+        versionCode = 25
+        versionName = "0.7.2"
         // Universal APK for the in-app updater: both ARM ABIs that real
         // phones use. x86/x86_64 emulator ABIs are left out to keep the
         // bundled ML Kit OCR models from doubling the download again.

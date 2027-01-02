@@ -57,12 +57,30 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.7.0"; const val REQ_IMPORT = 41
+    companion object { const val REQ_IMPORT = 41
         const val REQ_SAF_PDF = 42; const val REQ_SAF_IMAGES = 43
         const val REQ_CAMERA = 44; const val REQ_GALLERY = 45
         const val REQ_FILES = 46; const val REQ_CAM_PERM = 47
         const val REQ_SAF_DOCX = 48; const val REQ_OCR_GALLERY = 49
         const val REQ_SAF_TXT = 50; const val REQ_SAF_SEARCHABLE = 51 }
+
+    // Installed version, read at runtime from PackageManager — the
+    // single source of truth is versionName/versionCode in
+    // app/build.gradle.kts. NEVER hardcode a copy here: v0.7.1 shipped
+    // with a stale hardcoded "0.7.0", so the updater compared the
+    // latest release against 0.7.0 forever and looped. Fallback is
+    // 0.0.0/0 only if PackageManager somehow cannot report our own
+    // package (does not happen for an installed app).
+    private val ownPackageInfo: android.content.pm.PackageInfo? by lazy {
+        try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        } catch (_: Exception) { null }
+    }
+    private val currentVersionName: String
+        get() = ownPackageInfo?.versionName?.takeIf { it.isNotBlank() } ?: "0.0.0"
+    private val currentVersionCode: Long
+        get() = ownPackageInfo?.longVersionCode ?: 0L
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -930,7 +948,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         row.addView(brand)
-        row.addView(tv("v$VERSION", 11f, MUTED))
+        row.addView(tv("v$currentVersionName", 11f, MUTED))
         return row
     }
     private fun bannerView(): View? {
@@ -1188,7 +1206,7 @@ class MainActivity : Activity() {
         .joinToString("\n") { "\u2022 $it" }.ifBlank { "\u2022 Bug fixes and improvements" }
     private fun updateCard(): View = card().apply {
         addView(titleRow(R.drawable.ic_system_update, "Update available: v$updateTag"))
-        addView(bodyText("You have v$VERSION. What's new:")
+        addView(bodyText("You have v$currentVersionName. What's new:")
             .apply { setPadding(0, dp(4), 0, dp(6)) })
         addView(ScrollView(this@MainActivity).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1256,7 +1274,7 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(18), dp(20), dp(16))
             layoutParams = FrameLayout.LayoutParams(cardW, cardH)
             addView(titleRow(R.drawable.ic_system_update, "Update available"))
-            addView(tv("v$VERSION \u2192 v$updateTag", 13f, TEAL, true)
+            addView(tv("v$currentVersionName \u2192 v$updateTag", 13f, TEAL, true)
                 .apply { setPadding(0, dp(4), 0, dp(10)) })
             addView(tv("What's new:", 12.5f, MUTED)
                 .apply { setPadding(0, 0, 0, dp(8)) })
@@ -6188,7 +6206,7 @@ class MainActivity : Activity() {
             row.addView(iconTile(R.drawable.ic_document_scanner, MUTED, CARD, 48))
             texts.setPadding(dp(14), 0, 0, 0)
             texts.addView(cardTitle("Xscanner For Mobile"))
-            texts.addView(bodyText("Version $VERSION"))
+            texts.addView(bodyText("Version $currentVersionName"))
             row.addView(texts); addView(row)
             addView(bodyText("Updates are checked on open from GitHub Releases and verified " +
                 "(checksum, app and version) before installing. No account, no server, " +
@@ -6313,7 +6331,10 @@ class MainActivity : Activity() {
                 val conn = URL("https://api.github.com/repos/arybishal/XscannerForMobile/releases/latest")
                     .openConnection() as HttpURLConnection
                 conn.connectTimeout = 8000; conn.readTimeout = 8000
+                conn.useCaches = false
                 conn.setRequestProperty("Accept", "application/vnd.github+json")
+                conn.setRequestProperty("Cache-Control", "no-cache")
+                conn.setRequestProperty("Pragma", "no-cache")
                 if (conn.responseCode != 200) {
                     if (manual) runOnUiThread { toast("No published release found yet.") }
                     return@execute
@@ -6323,10 +6344,17 @@ class MainActivity : Activity() {
                 val notes = json.optString("body")
                 var apkUrl = ""; var apkDigest = ""
                 val assets = json.optJSONArray("assets")
-                if (assets != null) for (i in 0 until assets.length()) {
-                    val a = assets.getJSONObject(i)
-                    val name = a.optString("name")
-                    if (name == "XscannerForMobile-v$tag.apk") {
+                if (assets != null) {
+                    val byName = mutableMapOf<String, JSONObject>()
+                    for (i in 0 until assets.length()) {
+                        val a = assets.getJSONObject(i)
+                        byName[a.optString("name")] = a
+                    }
+                    // Exact asset name for this tag only — never a
+                    // near-match, other version, or .aab.
+                    val picked = UpdaterLogic.pickAsset(tag, byName.keys.toList())
+                    if (picked != null) {
+                        val a = byName.getValue(picked)
                         apkUrl = a.optString("browser_download_url")
                         apkDigest = a.optString("digest").removePrefix("sha256:")
                     }
@@ -6339,27 +6367,18 @@ class MainActivity : Activity() {
                 } catch (_: Exception) { false }
                 if (!urlOk) apkUrl = ""
                 runOnUiThread {
-                    if (tag.isNotEmpty() && isNewer(tag, VERSION) && apkUrl.isNotEmpty()) {
+                    if (tag.isNotEmpty() && UpdaterLogic.isNewer(tag, currentVersionName) && apkUrl.isNotEmpty()) {
                         updateTag = tag; updateUrl = apkUrl; updateNotes = notes; updateDigest = apkDigest
                         updateDismissed = false; render()
                         if (updatePopupShownFor != tag) {
                             updatePopupShownFor = tag; showUpdatePopup()
                         }
-                    } else if (manual) toast("You are on the latest version (v$VERSION).")
+                    } else if (manual) toast("You are on the latest version (v$currentVersionName).")
                 }
             } catch (_: Exception) {
                 if (manual) runOnUiThread { toast("Update check failed. Check internet.") }
             }
         }
-    }
-    private fun isNewer(a: String, b: String): Boolean {
-        val pa = a.split(".").map { it.toIntOrNull() ?: 0 }
-        val pb = b.split(".").map { it.toIntOrNull() ?: 0 }
-        for (i in 0 until maxOf(pa.size, pb.size)) {
-            val x = pa.getOrElse(i) { 0 }; val y = pb.getOrElse(i) { 0 }
-            if (x != y) return x > y
-        }
-        return false
     }
     private fun downloadUpdate(url: String) {
         if (url.isEmpty()) { toast("No update download link yet."); return }
@@ -6375,11 +6394,17 @@ class MainActivity : Activity() {
                 val start = URL(url)
                 if (start.protocol != "https" || start.host != "github.com")
                     throw Exception("Update link was not from GitHub; stopped for safety.")
+                // Never reuse a stale cached APK from an earlier
+                // attempt/version: delete before downloading.
+                val out = File(cacheDir, "XscannerForMobile-update.apk")
+                if (out.exists()) out.delete()
                 val conn = start.openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = true  // github.com -> signed CDN URL, https only
                 conn.connectTimeout = 15000; conn.readTimeout = 30000
+                conn.useCaches = false
+                conn.setRequestProperty("Cache-Control", "no-cache")
+                conn.setRequestProperty("Pragma", "no-cache")
                 val total = conn.contentLengthLong
-                val out = File(cacheDir, "XscannerForMobile-update.apk")
                 var done = 0L; var lastPct = -1
                 conn.inputStream.use { input ->
                     out.outputStream().use { output ->
@@ -6424,9 +6449,12 @@ class MainActivity : Activity() {
                         throw Exception("Update checksum did not match GitHub; file deleted for safety.")
                     }
                 }
+                @Suppress("DEPRECATION")
                 val info = packageManager.getPackageArchiveInfo(out.absolutePath, 0)
-                if (info == null || info.packageName != packageName ||
-                    !isNewer(info.versionName ?: "", VERSION)) {
+                if (!UpdaterLogic.isAcceptableArchive(
+                        packageName, currentVersionName, currentVersionCode,
+                        info?.packageName, info?.versionName,
+                        info?.longVersionCode ?: 0L)) {
                     out.delete()
                     throw Exception("Downloaded file was not a newer Xscanner update; file deleted for safety.")
                 }
