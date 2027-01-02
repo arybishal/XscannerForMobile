@@ -30,7 +30,8 @@ data class PageItem(
     var contrast: Int = 0,          // -100..100
     var grayscale: Boolean = false,
     var deskew: Float = 0f,         // fine straighten angle, degrees -10..10
-    var scale: Float = 1f           // resize/output scale 0.5..1.5
+    var scale: Float = 1f,          // resize/output scale 0.5..1.5
+    var source: String = ""         // "" printer | Camera | Gallery (v0.4.0)
 ) {
     fun toJson() = JSONObject().apply {
         put("id", id); put("file", file); put("rotation", rotation)
@@ -38,6 +39,7 @@ data class PageItem(
         put("cropR", cropR.toDouble()); put("cropB", cropB.toDouble())
         put("brightness", brightness); put("contrast", contrast); put("grayscale", grayscale)
         put("deskew", deskew.toDouble()); put("scale", scale.toDouble())
+        put("source", source)
     }
     companion object {
         fun fromJson(o: JSONObject) = PageItem(
@@ -45,7 +47,8 @@ data class PageItem(
             o.optDouble("cropL").toFloat(), o.optDouble("cropT").toFloat(),
             o.optDouble("cropR").toFloat(), o.optDouble("cropB").toFloat(),
             o.optInt("brightness"), o.optInt("contrast"), o.optBoolean("grayscale"),
-            o.optDouble("deskew").toFloat(), o.optDouble("scale", 1.0).toFloat())
+            o.optDouble("deskew").toFloat(), o.optDouble("scale", 1.0).toFloat(),
+            o.optString("source"))
     }
 }
 
@@ -123,28 +126,27 @@ object Store {
         return PageItem(id, outFile.absolutePath)
     }
 
-    fun addImported(ctx: Context, uri: Uri): PageItem? {
+    /** Save an already-processed bitmap (camera scan) as a session page. */
+    fun addBitmapPage(ctx: Context, bmp: Bitmap, quality: String,
+                      source: String): PageItem {
         val id = System.currentTimeMillis().toString() + "_" + (Math.random() * 10000).toInt()
-        val out = File(sessionDir(ctx), "page_$id.jpg")
+        val outFile = File(sessionDir(ctx), "page_$id.jpg")
+        val part = File(sessionDir(ctx), "page_$id.jpg.tmp")
+        FileOutputStream(part).use {
+            bmp.compress(Bitmap.CompressFormat.JPEG, qualityJpeg(quality), it)
+            it.fd.sync()
+        }
+        if (!part.renameTo(outFile)) { part.copyTo(outFile, true); part.delete() }
+        return PageItem(id, outFile.absolutePath, source = source)
+    }
+
+    fun addImported(ctx: Context, uri: Uri): PageItem? {
+        // EXIF rotation baked in (camera photos are often stored sideways),
+        // sampled decode so a full-res photo cannot OOM the app.
+        val bmp = CameraScan.decodeOriented(ctx, null, uri, 3500) ?: return null
         return try {
-            // Bounds first, then sampled decode: a full-res camera photo
-            // decoded whole can be 100+ MB and OOM-crash the app.
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            ctx.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, bounds)
-            } ?: return null
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-            var sample = 1
-            while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 3500) sample *= 2
-            val bmp = ctx.contentResolver.openInputStream(uri)?.use { input ->
-                BitmapFactory.decodeStream(input, null,
-                    BitmapFactory.Options().apply { inSampleSize = sample })
-            } ?: return null
-            try {
-                FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
-            } finally { bmp.recycle() }
-            PageItem(id, out.absolutePath)
-        } catch (_: Throwable) { null }
+            addBitmapPage(ctx, bmp, "High", "Gallery")
+        } catch (_: Throwable) { null } finally { bmp.recycle() }
     }
 
     private fun renderPdfFirstPage(pdf: File): Bitmap {

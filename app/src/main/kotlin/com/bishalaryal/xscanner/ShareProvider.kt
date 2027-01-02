@@ -13,7 +13,7 @@ import java.io.FileNotFoundException
 /** Serves exported files / downloaded update APK to share sheet and installer. */
 class ShareProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
-    private fun fileFor(uri: Uri): File {
+    private fun fileFor(uri: Uri, forWrite: Boolean = false): File {
         // Only plain file names this app created, only from its own
         // shared/exports/cache dirs. Reject separators and ".." so a
         // crafted URI can never walk out of those directories, even if a
@@ -25,8 +25,19 @@ class ShareProvider : ContentProvider() {
                 it.endsWith(".jpeg") || it.endsWith(".png") || it.endsWith(".apk") })
             throw FileNotFoundException(name)
         val ctx = context!!
+        // Camera capture (v0.4.0): the camera app writes the full-size
+        // photo into cache/capture via a write grant. Only that dir is
+        // writable, and only plain .jpg names this app created.
+        if (forWrite) {
+            val dir = File(ctx.cacheDir, "capture").apply { mkdirs() }
+            val f = File(dir, name)
+            if (!f.canonicalPath.startsWith(dir.canonicalPath + File.separator))
+                throw FileNotFoundException(name)
+            return f
+        }
         val dirs = listOf(File(ctx.cacheDir, "shared"),
-            File(ctx.filesDir, "exports"), ctx.cacheDir)
+            File(ctx.filesDir, "exports"), File(ctx.cacheDir, "capture"),
+            ctx.cacheDir)
         for (dir in dirs) {
             val f = File(dir, name)
             val canonDir = dir.canonicalPath
@@ -35,8 +46,15 @@ class ShareProvider : ContentProvider() {
         }
         throw FileNotFoundException(name)
     }
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
-        ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.MODE_READ_ONLY)
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        val write = mode.contains("w") || mode.contains("+")
+        return if (write) ParcelFileDescriptor.open(fileFor(uri, true),
+            ParcelFileDescriptor.MODE_READ_WRITE or
+                ParcelFileDescriptor.MODE_CREATE or
+                ParcelFileDescriptor.MODE_TRUNCATE)
+        else ParcelFileDescriptor.open(fileFor(uri),
+            ParcelFileDescriptor.MODE_READ_ONLY)
+    }
     override fun getType(uri: Uri): String = when {
         uri.toString().endsWith(".pdf") -> "application/pdf"
         uri.toString().endsWith(".png") -> "image/png"

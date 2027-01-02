@@ -4,6 +4,9 @@
 <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
 <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
 <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+<queries>
+<intent><action android:name="android.media.action.IMAGE_CAPTURE"/></intent>
+</queries>
 <application android:label="Xscanner" android:icon="@mipmap/ic_launcher" android:theme="@style/AppTheme"
   android:allowBackup="false" android:fullBackupContent="@xml/backup_rules"
   android:dataExtractionRules="@xml/data_extraction_rules"

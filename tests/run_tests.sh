@@ -11,3 +11,7 @@ javac -d "$OUT" tests/stubs/org/xmlpull/v1/XmlPullParser.java tests/stubs/androi
   -d "$OUT" app/src/main/kotlin/com/bishalaryal/xscanner/Escl.kt tests/MockEsclTest.kt
 java -Dhttp.proxyHost= -Dhttps.proxyHost= -Dhttp.nonProxyHosts="127.0.0.1|localhost" -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
   com.bishalaryal.xscanner.MockEsclTest
+"$KOTLINC" -classpath "$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
+  -d "$OUT" app/src/main/kotlin/com/bishalaryal/xscanner/DocProcess.kt tests/DocProcessTest.kt
+java -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
+  com.bishalaryal.xscanner.DocProcessTest
