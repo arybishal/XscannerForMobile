@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.7.3 — Delete a page from its thumbnail (2 Jan 2027)
+
+- Every page thumbnail on the Pages screen now has a small circular
+  X badge on its top-right corner. Tap it to delete that unwanted
+  page straight away — no need to open it in the editor first. The
+  badge is small to look at (24 dp) but has a full 48 dp touch
+  target and a "Delete page N" TalkBack label, and it reads clearly
+  in light and dark theme.
+- Deleting is safe: a "Page N deleted" bar with **Undo** appears
+  for a few seconds. Undo puts the page back at the same position
+  with its edits intact; the page file is only removed after the
+  bar goes away. The editor's Delete button now uses the same
+  delete + Undo path instead of a confirm dialog.
+- Deleting the page open in the editor moves to the neighbouring
+  page; deleting the last page shows the empty state. Page numbers,
+  the editor and the autosaved draft update immediately. Tapping
+  the X never opens the editor, and long-press drag to reorder is
+  unchanged.
+- Tests: synthetic 95/95 + mock eSCL 21/21 + OCR 27/27 + updater
+  22/22 + new page delete/undo 21/21. Phone check pending.
+
 ## v0.7.2 — Updater loop fix (2 Jan 2027)
 
 - Fixed the endless "update available" loop: v0.7.1 still carried a

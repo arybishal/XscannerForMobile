@@ -115,7 +115,7 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 
 ### Edit pages
 
-- Thumbnail strip: **add more pages** into the same document, **reorder, duplicate, delete, rotate**, and **rescan one page** in place.
+- Thumbnail strip: **add more pages** into the same document, **reorder, duplicate, rotate**, and **rescan one page** in place. Each thumbnail has a small **X badge** on its top-right corner to delete an unwanted page in one tap, with an **Undo** bar if you tapped by mistake.
 - One-preview editor: **crop with drag handles, pinch zoom, brightness, contrast, straighten, resize, greyscale**, rotate and reset. The page image is never tinted by the UI theme.
 - **Annotate**: **Sign** (signature pad, clear, saved for reuse, drag/resize on the page), **Draw** (pen colour/width), **Smart Erase** (cover brush), **Add text** (typed, drag, size/colour) and **Watermark** (diagonal text, opacity, this page or all pages). Marks preview first, flatten into the page on **Apply**, with Undo/Cancel before that.
 
@@ -206,7 +206,7 @@ Only options reported by your scanner's capabilities are shown. Your last settin
 
 ## Page editor
 
-Every document is a list of pages you fully control: add pages with **+**, drag to reorder, duplicate, delete, rotate, or rescan a single page without redoing the document. The editor gives crop handles, pinch zoom, brightness/contrast, straighten, resize and greyscale on one preview — what you see is exactly what exports.
+Every document is a list of pages you fully control: add pages with **+**, drag to reorder, duplicate, rotate, or rescan a single page without redoing the document. Delete an unwanted page with the **X badge** on its thumbnail (or the editor's Delete button) — an **Undo** bar appears for a few seconds in case of a mistaken tap. The editor gives crop handles, pinch zoom, brightness/contrast, straighten, resize and greyscale on one preview — what you see is exactly what exports.
 
 ## Export, share and print
 
