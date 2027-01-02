@@ -2,6 +2,9 @@
 
 Full notes and APK downloads for every version: https://github.com/arybishal/XscannerForMobile/releases
 
+## v0.5.0 — Home tools grid + in-app camera (2 Jan 2027)
+CamScanner-style Home: Search documents (live Recents filter), 8-tool grid (Smart Scan, Printer Scan, Import Images, Import Files with PDF page import, ID Cards front+back on one A4 page, Extract Text coming-soon, PDF Tools compress/extract/split/merge, All tools), Recents, big camera button. Full-screen in-app Camera2 camera: flash Off/Auto/On, HD toggle, tap-to-focus, Single/Batch with page badge + Done, mode strip (Scan/ID Cards functional; Extract Text/Sign/Smart Erase coming soon), shutter, Import shortcuts, CAMERA permission with explanation + camera-app fallback on denial. Tests: DocProcess 36/36 + mock eSCL 21/21. Real-camera phone test pending.
+
 ## v0.4.0 — Camera scan (2 Jan 2027)
 CamScanner-style camera document scanning in the same app: capture via the phone camera app (no CAMERA permission), automatic edge detection with 4 draggable corners, perspective correction, Original/Enhanced/Grayscale/B&W filters, Small/Balanced/High quality + A4/Letter/ID-card page size, batch multi-page capture, gallery multi-import (Photo Picker), camera/printer/gallery pages mixed in one document, EXIF rotation fixed. Pure-Kotlin processing, no new SDK/permission; synthetic-image tests 28/28 + mock eSCL 21/21. Real-camera phone test pending.
 

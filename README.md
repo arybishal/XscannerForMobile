@@ -89,15 +89,27 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 - **Reliable jobs**: scanner-busy (HTTP 503) retries with backoff, refused settings (HTTP 409) get a clear message, and **Cancel works immediately**, releasing the scanner.
 - **Crash-safe draft autosave** — an app crash or switch does not lose your document.
 
-### Camera scan (new in v0.4.0)
+### Home tools grid (new in v0.5.0)
 
-- **Scan with your phone camera** — no printer needed. Home → **Scan with camera**, or Pages → **+** → Camera. Capture one page or **batch many pages** into one PDF with **+ Capture more**.
+- **Search documents** filters your Recents live by name.
+- **8 tools**: Smart Scan, Printer Scan, Import Images, **Import Files**
+  (PDF pages rendered into the document, capped at 50 per file),
+  **ID Cards** (front + back composed on one A4 page), Extract Text
+  (OCR, coming in a later phase), **PDF Tools** (compress/export
+  quality with size estimate, extract a page, split into single-page
+  PDFs, merge PDFs into the document) and **All** tools.
+- **Recents** with page count, source and size, plus a big circular
+  camera button above the bottom bar.
+
+### Camera scan (v0.4.0, in-app camera in v0.5.0)
+
+- **Scan with your phone camera** — no printer needed. Home → **Smart Scan** (or the big camera button), or Pages → **+** → Camera. A full-screen **in-app camera** (Camera2) with flash Off/Auto/On, **HD quality** toggle, tap-to-focus, **Single / Batch** modes, a mode strip (Scan, ID Cards functional; Extract Text, Sign and Smart Erase are honestly marked coming soon), big shutter button and Import Images/Files shortcuts.
 - **Automatic edge detection** finds the document and pre-fills **4 draggable corners**; drag any corner if it missed, and **perspective correction** straightens tilted paper into a flat page. Detection failure is never a dead end — manual corners always work.
 - **Filters**: Original, **Enhanced** (default), Grayscale and **B&W** (adaptive threshold, clean text under shadows), with live preview.
 - **Quality settings**: Small / Balanced / High control the saved page resolution and PDF size; **page size** A4 / Letter / ID card. Last filter, quality and size are remembered.
 - **Import from gallery**: pick up to 20 photos at once (system Photo Picker, no storage permission); each goes through the same corners + filter flow.
 - **Mix sources**: camera, gallery and printer pages live in the **same document** — reorder, edit and export one PDF.
-- **No camera permission**: your phone's camera app takes the photo; Xscanner processes it entirely on-device. No SDK, no upload, works offline.
+- **Camera permission, explained first**: the in-app camera asks for the CAMERA permission with a plain explanation; deny it and Xscanner falls back to your phone's camera app (the v0.4.0 flow) — never a dead end. Processing is entirely on-device. No SDK, no upload, works offline.
 
 ### Edit pages
 
@@ -187,7 +199,7 @@ History lists every export with thumbnail, date, page count and size — rename,
 ## Compatibility and honest limits
 
 - ✅ **Proven:** HP Color LaserJet MFP M283fdw (flatbed + ADF, multi-page PDF) on a real phone.
-- 🟡 **Camera scan (v0.4.0):** edge detection, perspective warp and filters are unit-tested on synthetic document images; real-camera phone testing is in progress. Busy backgrounds can fool edge detection more often than ML-based scanners — drag the corners to fix it.
+- 🟡 **Camera scan (v0.5.0):** in-app Camera2 preview/capture is static-verified only; edge detection, perspective warp and filters are unit-tested on synthetic document images; real-camera phone testing is in progress. Busy backgrounds can fool edge detection more often than ML-based scanners — drag the corners to fix it.
 - 🟡 **Expected, untested:** other eSCL/AirScan models from HP, Canon, Brother, Epson, Fujitsu and others. Firmware differences exist — if your model fails, send the diagnostic log via an issue.
 - ❌ **Not in this version:** OCR / searchable PDF, WSD/WS-Scan, USB OTG, WIA/TWAIN (those are Windows driver models), TIFF, cloud backup. A scanner-sent multi-page PDF currently renders its first page only.
 - 📦 **Distribution:** GitHub APK with in-app updates. Not on Google Play yet.
