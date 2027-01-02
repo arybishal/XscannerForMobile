@@ -5394,12 +5394,11 @@ class MainActivity : Activity() {
                 h.name.ifBlank { File(h.file).nameWithoutExtension },
                 h.folder, h.tags, h.time,
                 if (File(h.file).exists()) File(h.file).length() else 0L,
-                h.pages) }
+                h.pages, h.time.toString() + "|" + h.file) }
         val kept = DocProcess.filterLibrary(metas, histQuery, histFolder,
             histTag, histSort)
         val hist = kept.map { meta ->
-            all.first { it.time == meta.time &&
-                it.name.ifBlank { File(it.file).nameWithoutExtension } == meta.name } }
+            all.first { it.time.toString() + "|" + it.file == meta.id } }
         if (hist.isEmpty()) {
             container.addView(tv("No documents match this search / filter.",
                 14f, MUTED).apply { setPadding(0, dp(20), 0, dp(20)) })

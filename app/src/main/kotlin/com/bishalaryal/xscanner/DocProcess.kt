@@ -671,7 +671,7 @@ object DocProcess {
     // Library organisation (folders/tags/sort/search), pure + tested.
     data class LibraryDoc(val name: String, val folder: String,
                           val tags: List<String>, val time: Long,
-                          val size: Long, val pages: Int)
+                          val size: Long, val pages: Int, val id: String = "")
     val SORTS = listOf("Newest", "Oldest", "Name A-Z", "Name Z-A",
         "Largest", "Smallest", "Most pages", "Fewest pages")
     /** folder "" = all, "Unfiled" = no folder; tag "" = all tags. */
