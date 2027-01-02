@@ -14,6 +14,7 @@
   <img alt="Android 9 and above" src="https://img.shields.io/badge/Android-9%2B-111113">
   <img alt="Written in Kotlin" src="https://img.shields.io/badge/Kotlin-native-111113">
   <img alt="No ads, no account" src="https://img.shields.io/badge/ads-none%20%C2%B7%20account-none-111113">
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-111113"></a>
   <a href="https://github.com/arybishal/XscannerForMobile/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/arybishal/XscannerForMobile/total?color=2563EB"></a>
 </p>
 
@@ -274,7 +275,9 @@ Every version is published with full notes and the APK on the [Releases page](ht
 
 Issues and pull requests are welcome — especially **scanner compatibility reports** (brand, model, firmware, and the diagnostic log). See [CONTRIBUTING.md](CONTRIBUTING.md). For security reports, see [SECURITY.md](SECURITY.md).
 
-> **Licence:** no licence file yet — all rights reserved by the author until one is chosen. Ask before reusing the code.
+## License
+
+Xscanner For Mobile is open source under the [MIT License](LICENSE) — free to use, copy, modify and distribute, with the copyright notice kept. Copyright © 2026–2027 Bishal Aryal.
 
 ## Author
 
