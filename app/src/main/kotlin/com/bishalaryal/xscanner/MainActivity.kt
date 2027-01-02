@@ -57,10 +57,11 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.5.1"; const val REQ_IMPORT = 41
+    companion object { const val VERSION = "0.6.0"; const val REQ_IMPORT = 41
         const val REQ_SAF_PDF = 42; const val REQ_SAF_IMAGES = 43
         const val REQ_CAMERA = 44; const val REQ_GALLERY = 45
-        const val REQ_FILES = 46; const val REQ_CAM_PERM = 47 }
+        const val REQ_FILES = 46; const val REQ_CAM_PERM = 47
+        const val REQ_SAF_DOCX = 48 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -162,7 +163,17 @@ class MainActivity : Activity() {
     // v0.5.0 Home tools grid + in-app camera.
     private var homeQuery = ""
     private var toolScreen = ""   // "" | all | pdf | extract
-    private var camMode = "Scan"  // Scan | ID Cards
+    private var camMode = "Scan"  // Scan | ID Cards | Book | Sign | Smart Erase
+    private var autoCapture = false
+    private var histQuery = ""; private var histFolder = ""
+    private var histTag = ""; private var histSort = "Newest"
+    private var camTextureRef: TextureView? = null
+    private var camGuideRef: View? = null
+    private var autoHandler: Handler? = null
+    private var lastQuad: FloatArray? = null
+    private var stableFrames = 0
+    private var countdown = 0
+    private var autoCooldownUntil = 0L
     private var batchMode = false
     private var flashMode = "Off" // Off | Auto | On
     private var hdOn = true
@@ -304,7 +315,22 @@ class MainActivity : Activity() {
         override fun setTitle(title: CharSequence?): AlertDialog.Builder {
             val t = title?.toString()?.lowercase() ?: ""
             setIcon(when {
-                "clear history" in t || "clear scan history" in t -> R.drawable.ic_delete_sweep
+                "sign" in t -> R.drawable.ic_badge
+            "smart erase" in t || "erase" in t -> R.drawable.ic_delete_sweep
+            "draw" in t -> R.drawable.ic_edit
+            "watermark" in t -> R.drawable.ic_auto_fix_high
+            "add text" in t -> R.drawable.ic_text_fields
+            "book" in t -> R.drawable.ic_description
+            "folder" in t -> R.drawable.ic_folder
+            "tag" in t -> R.drawable.ic_badge
+            "sort" in t -> R.drawable.ic_tune
+            "word" in t || "docx" in t -> R.drawable.ic_description
+            "long image" in t -> R.drawable.ic_image
+            "gallery" in t && "save" in t -> R.drawable.ic_photo_library
+            "filter" in t -> R.drawable.ic_auto_fix_high
+            "undo" in t -> R.drawable.ic_restart_alt
+            "apply" in t -> R.drawable.ic_check
+            "clear history" in t || "clear scan history" in t -> R.drawable.ic_delete_sweep
             "delete" in t || "clear" in t -> R.drawable.ic_delete
                 "rename" in t -> R.drawable.ic_edit
                 "camera" in t -> R.drawable.ic_photo_camera
@@ -696,7 +722,11 @@ class MainActivity : Activity() {
                     "Original" -> R.drawable.ic_image
                     "Enhanced" -> R.drawable.ic_auto_fix_high
                     "Grayscale" -> R.drawable.ic_contrast
-                    "B&W", "Black & white" -> R.drawable.ic_brightness_6
+                    "B&W", "Black & white", "B&W Pro" -> R.drawable.ic_brightness_6
+                    "Magic", "Magic Pro", "No Shadow" -> R.drawable.ic_auto_fix_high
+                    "Lighten" -> R.drawable.ic_light_mode
+                    "Sepia" -> R.drawable.ic_photo
+                    "Invert" -> R.drawable.ic_contrast
                     "Color" -> R.drawable.ic_photo
                     "Small", "Balanced", "High" -> R.drawable.ic_compress
                     "A4", "Letter", "Legal", "A5", "Max area" -> R.drawable.ic_description
@@ -1590,6 +1620,7 @@ class MainActivity : Activity() {
         e.putString("source", choice.source).putInt("dpi", choice.dpi)
             .putString("color", choice.colorMode).putString("format", choice.format)
         e.putString("camFilter", camFilter).putString("camPageSize", camPageSize)
+            .putBoolean("autoCapture", autoCapture)
             .putString("exportQuality", exportQuality)
         e.putString("preset", presetName)
             .putString("page", choice.pageName).putInt("w", choice.width300)
@@ -1637,6 +1668,7 @@ class MainActivity : Activity() {
         camFilter = pr.getString("camFilter", "Enhanced") ?: "Enhanced"
         if (camFilter !in DocProcess.FILTERS) camFilter = "Enhanced"
         camPageSize = pr.getString("camPageSize", "A4") ?: "A4"
+        autoCapture = pr.getBoolean("autoCapture", false)
         exportQuality = pr.getString("exportQuality", "Balanced") ?: "Balanced"
         exportPageName = choice.pageName
         exportW300 = choice.width300; exportH300 = choice.height300
@@ -1790,7 +1822,8 @@ class MainActivity : Activity() {
         val hist = Store.loadHistory(this).filter {
             DocProcess.matchesQuery(
                 it.name.ifBlank { File(it.file).nameWithoutExtension } +
-                    " " + it.scanner + " " + it.format, homeQuery) }
+                    " " + it.scanner + " " + it.format + " " + it.folder +
+                    " " + it.tags.joinToString(" "), homeQuery) }
         if (hist.isEmpty()) {
             container.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
@@ -1986,12 +2019,20 @@ class MainActivity : Activity() {
                 { toolScreen = ""; launchImportFiles(false) },
             Pair("ID Cards", "Front and back on one A4 page") to
                 { toolScreen = ""; openCameraMode("ID Cards") },
+            Pair("Book Scan", "Capture an open book, split into two pages") to
+                { toolScreen = ""; openCameraMode("Book") },
+            Pair("Sign", "Capture or import, then place your signature") to
+                { toolScreen = ""; openCameraMode("Sign") },
+            Pair("Smart Erase", "Capture or import, then cover parts of the page") to
+                { toolScreen = ""; openCameraMode("Smart Erase") },
             Pair("Extract Text", "OCR — coming in a later phase") to
                 { toolScreen = "extract"; render() },
             Pair("PDF Tools", "Compress, split, extract, merge") to
                 { toolScreen = "pdf"; render() },
             Pair("Pages", "Edit, reorder and export the document") to
                 { toolScreen = ""; screen = Screen.EDIT; render() },
+            Pair("History & folders", "Folders, tags, sort and search") to
+                { toolScreen = ""; screen = Screen.HISTORY; render() },
             Pair("History", "Exports saved on this phone") to
                 { toolScreen = ""; screen = Screen.HISTORY; render() },
             Pair("Settings", "Theme, scanners, updates") to
@@ -2054,6 +2095,22 @@ class MainActivity : Activity() {
                 "One PDF per page, saved to Downloads") {
                 if (pages.isEmpty()) toast("No pages yet")
                 else splitPdf() })
+            addView(divider())
+            addView(divider())
+            addView(toolListRow("Long image",
+                "All pages stitched into one tall image") {
+                if (pages.isEmpty()) toast("No pages yet")
+                else { toolScreen = ""; exportLongImage(false, false) } })
+            addView(divider())
+            addView(toolListRow("PDF to images",
+                "Save pages as images to the gallery") {
+                if (pages.isEmpty()) toast("No pages yet")
+                else { toolScreen = ""; savePagesToGallery(false) } })
+            addView(divider())
+            addView(toolListRow("Word .docx (image-based)",
+                "Pages as pictures in a Word file, no OCR text") {
+                if (pages.isEmpty()) toast("No pages yet")
+                else { toolScreen = ""; exportDocx(false) } })
             addView(divider())
             addView(toolListRow("Merge PDFs / files",
                 "Import PDF pages into this document, then export as one") {
@@ -2908,6 +2965,30 @@ class MainActivity : Activity() {
             }
             return
         }
+        if (requestCode == REQ_SAF_DOCX && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            busy = true; busyText = "Building Word file…"; render()
+            val snapshot = pages.toList()
+            io.execute {
+                try {
+                    val file = Store.exportDocx(
+                        this, snapshot, exportBase(), exportQuality)
+                    Store.addHistory(this, Store.HistoryEntry(
+                        System.currentTimeMillis(), docSourceLabel(snapshot),
+                        snapshot.size, "DOCX", file.absolutePath, exportBase()))
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { it.copyTo(out) } }
+                        ?: throw Exception("Could not write to the chosen file")
+                    runOnUiThread { busy = false
+                        showBanner("Word file (image-based, no OCR text) " +
+                            "saved to your chosen folder") }
+                } catch (e: Throwable) {
+                    runOnUiThread { busy = false
+                        showBanner("Save failed: ${e.message}", true) }
+                }
+            }
+            return
+        }
         if (requestCode == REQ_SAF_IMAGES && resultCode == RESULT_OK) {
             val tree = data?.data ?: return
             busy = true; busyText = "Exporting images…"; render()
@@ -2944,8 +3025,10 @@ class MainActivity : Activity() {
         if (requestCode == REQ_CAMERA) {
             val file = pendingFile
             if (resultCode == RESULT_OK && file != null && file.length() > 0) {
-                if (camMode == "ID Cards") handleIdCapture(file)
-                else beginPending(file, "Camera")
+                // Book/Sign/Smart Erase/ID go straight to processing;
+                // plain Scan keeps the corners + filter review.
+                if (camMode == "Scan") beginPending(file, "Camera")
+                else handleCaptured(file)
             } else if (resultCode == RESULT_OK) {
                 discardPending()
                 showBanner("The camera did not save a photo. Try again, " +
@@ -3008,7 +3091,9 @@ class MainActivity : Activity() {
     private fun openCameraMode(mode: String) {
         if (busy) return
         camMode = mode; camBatchAdded = 0
-        if (mode == "ID Cards") { idFrontPage = null; batchMode = false }
+        lastQuad = null; stableFrames = 0; countdown = 0
+        if (mode == "ID Cards" || mode == "Sign" || mode == "Smart Erase") {
+            idFrontPage = null; batchMode = false }
         hdOn = exportQuality == "High"
         if (checkSelfPermission(Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED) {
@@ -3125,6 +3210,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.parseColor("#1A1A1C"))
         }
         val texture = TextureView(this).apply {
+            camTextureRef = this
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT)
@@ -3143,12 +3229,10 @@ class MainActivity : Activity() {
                 true }
         }
         previewBox.addView(texture)
-        camPromptRef = camText(when {
-            camMode == "ID Cards" && idFrontPage == null ->
-                "ID Cards — capture the FRONT"
-            camMode == "ID Cards" -> "Flip the card — capture the BACK"
-            batchMode -> "Batch — keep capturing, then Done"
-            else -> "Fit the page in frame, then tap the shutter" }, 13f).apply {
+        camPromptRef = camText(camPromptText(), 13f).apply {
+            setOnClickListener {
+                if (countdown > 0) { cancelCountdown()
+                    toast("Auto-capture cancelled") } }
             background = glassBg(Color.argb(150, 0, 0, 0), 1f, 999, lens = false)
             setPadding(dp(14), dp(8), dp(14), dp(8))
             layoutParams = FrameLayout.LayoutParams(
@@ -3157,6 +3241,27 @@ class MainActivity : Activity() {
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(14) }
         }
         previewBox.addView(camPromptRef)
+        // Book mode centre guide: align the book spine with this line.
+        camGuideRef = FrameLayout(this).apply {
+            visibility = if (camMode == "Book") View.VISIBLE else View.GONE
+            contentDescription = "Book centre guide"
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT)
+            addView(View(this@MainActivity).apply {
+                setBackgroundColor(Color.argb(200, 255, 255, 255))
+                layoutParams = FrameLayout.LayoutParams(dp(2),
+                    ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER) })
+            addView(camText("Book spine here", 12f).apply {
+                background = glassBg(Color.argb(150, 0, 0, 0), 1f, 999, lens = false)
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                    .apply { bottomMargin = dp(70) } })
+        }
+        previewBox.addView(camGuideRef)
         camBadgeRef = camText("${pages.size} page${if (pages.size == 1) "" else "s"}",
             12f, Color.BLACK, true).apply {
             background = glassBg(Color.WHITE, 1f, 999, lens = false)
@@ -3212,6 +3317,8 @@ class MainActivity : Activity() {
             if (!batchMode) Color.BLACK else Color.WHITE, !batchMode)
         val batchTv = camText("Batch", 13.5f,
             if (batchMode) Color.BLACK else Color.WHITE, batchMode)
+        val autoTv = camText("Auto", 13.5f,
+            if (autoCapture) Color.BLACK else Color.WHITE, autoCapture)
         fun styleToggle() {
             singleTv.setTextColor(if (!batchMode) Color.BLACK else Color.WHITE)
             batchTv.setTextColor(if (batchMode) Color.BLACK else Color.WHITE)
@@ -3219,8 +3326,13 @@ class MainActivity : Activity() {
                 if (!batchMode) Color.WHITE else Color.TRANSPARENT, 1f, 999, lens = false)
             batchTv.background = glassBg(
                 if (batchMode) Color.WHITE else Color.TRANSPARENT, 1f, 999, lens = false)
+            autoTv.setTextColor(if (autoCapture) Color.BLACK else Color.WHITE)
+            autoTv.background = glassBg(
+                if (autoCapture) Color.WHITE else Color.TRANSPARENT, 1f, 999, lens = false)
+            autoTv.contentDescription = if (autoCapture)
+                "Auto-capture on, tap to turn off" else "Auto-capture off, tap to turn on"
         }
-        listOf(singleTv, batchTv).forEach {
+        listOf(singleTv, batchTv, autoTv).forEach {
             it.minWidth = dp(84); it.minimumHeight = dp(44)
             it.setPadding(dp(18), dp(10), dp(18), dp(10)) }
         styleToggle()
@@ -3228,6 +3340,15 @@ class MainActivity : Activity() {
             if (batchMode) { batchMode = false; styleToggle(); refreshCameraChrome() } }
         batchTv.setOnClickListener {
             if (!batchMode) { batchMode = true; styleToggle(); refreshCameraChrome() } }
+        autoTv.setOnClickListener {
+            autoCapture = !autoCapture; saveSaved()
+            if (!autoCapture) cancelCountdown()
+            lastQuad = null; stableFrames = 0
+            styleToggle(); refreshCameraChrome()
+            toast(if (autoCapture)
+                "Auto-capture on — hold steady over a page"
+                else "Auto-capture off")
+            if (autoCapture) startAutoCaptureLoop() }
         root.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
@@ -3237,10 +3358,10 @@ class MainActivity : Activity() {
                 topMargin = dp(12); bottomMargin = dp(4) }
             background = glassBg(Color.parseColor("#2C2C2E"), 1f, 999, lens = false)
             setPadding(dp(4), dp(4), dp(4), dp(4))
-            addView(singleTv); addView(batchTv)
+            addView(singleTv); addView(batchTv); addView(autoTv)
         })
         // Mode strip
-        val modes = listOf("Extract Text", "Sign", "Scan", "ID Cards", "Smart Erase")
+        val modes = listOf("Extract Text", "Sign", "Scan", "Book", "ID Cards", "Smart Erase")
         root.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(LinearLayout(this@MainActivity).apply {
@@ -3258,13 +3379,17 @@ class MainActivity : Activity() {
                                 if (sel) ", selected" else ""
                             setOnClickListener {
                                 when (mode) {
-                                    "Scan", "ID Cards" -> {
+                                    "Extract Text" -> toast(
+                                        "Extract Text (OCR) is coming in a later phase")
+                                    else -> {
                                         if (camMode != mode) {
                                             camMode = mode
-                                            if (mode == "ID Cards") {
+                                            lastQuad = null; stableFrames = 0
+                                            cancelCountdown()
+                                            if (mode == "ID Cards" || mode == "Sign" ||
+                                                mode == "Smart Erase") {
                                                 idFrontPage = null; batchMode = false }
                                             refreshCameraChrome() } }
-                                    else -> toast("$mode is coming in a later phase")
                                 } }
                         }
                     camModeRefs[mode] = modeTv; addView(modeTv)
@@ -3304,17 +3429,84 @@ class MainActivity : Activity() {
         })
         setContentView(root)
         activeScroll = null; renderedScreen = screen
+        if (autoCapture) startAutoCaptureLoop()
+    }
+
+    private fun camPromptText(): String = when {
+        countdown > 0 -> "Auto-capture in $countdown — tap here to cancel"
+        camMode == "ID Cards" && idFrontPage == null ->
+            "ID Cards — capture the FRONT"
+        camMode == "ID Cards" -> "Flip the card — capture the BACK"
+        camMode == "Book" -> "Book — line the spine up with the centre guide"
+        camMode == "Sign" -> "Sign — capture the page, then place your signature"
+        camMode == "Smart Erase" -> "Smart Erase — capture, then cover what you remove"
+        autoCapture -> "Auto-capture on — hold steady over the page"
+        batchMode -> "Batch — keep capturing, then Done"
+        else -> "Fit the page in frame, then tap the shutter" }
+
+    private fun cancelCountdown() {
+        countdown = 0; stableFrames = 0; lastQuad = null
+        if (camStage == 4) camPromptRef?.text = camPromptText()
+    }
+
+    /**
+     * Auto-capture: sample the preview, detect the document quad, and
+     * require it to stay put across frames before a cancellable
+     * countdown fires the shutter once. Cooldown after each capture
+     * prevents duplicates; manual shutter always works.
+     */
+    private fun startAutoCaptureLoop() {
+        val handler = autoHandler ?: Handler(Looper.getMainLooper())
+            .also { autoHandler = it }
+        handler.removeCallbacksAndMessages(null)
+        handler.postDelayed(object : Runnable {
+            override fun run() {
+                if (camStage != 4 || !autoCapture) return
+                if (!capturing && countdown == 0 &&
+                    System.currentTimeMillis() > autoCooldownUntil) {
+                    val bmp = try { camTextureRef?.getBitmap(240, 320) }
+                        catch (_: Throwable) { null }
+                    if (bmp != null) {
+                        val quad = CameraScan.detectCorners(bmp)
+                        bmp.recycle()
+                        if (quad != null &&
+                            DocProcess.quadMovement(lastQuad, quad) < 0.02f) {
+                            stableFrames++
+                        } else stableFrames = if (quad != null) 1 else 0
+                        lastQuad = quad
+                        if (stableFrames >= 3) {
+                            stableFrames = 0; countdown = 3
+                            camPromptRef?.text = camPromptText()
+                            handler.postDelayed({ countdownStep() }, 700L)
+                        }
+                    }
+                }
+                handler.postDelayed(this, 650L)
+            }
+        }, 650L)
+    }
+    private fun countdownStep() {
+        if (camStage != 4 || !autoCapture || countdown == 0) {
+            countdown = 0; return
+        }
+        countdown--
+        if (countdown > 0) {
+            camPromptRef?.text = camPromptText()
+            autoHandler?.postDelayed({ countdownStep() }, 700L)
+        } else {
+            camPromptRef?.text = camPromptText()
+            autoCooldownUntil = System.currentTimeMillis() + 3000L
+            lastQuad = null; stableFrames = 0
+            capturePhoto()
+        }
     }
 
     /** Update camera chrome in place — never re-render (that would
      *  tear down the live preview surface). */
     private fun refreshCameraChrome() {
-        camPromptRef?.text = when {
-            camMode == "ID Cards" && idFrontPage == null ->
-                "ID Cards — capture the FRONT"
-            camMode == "ID Cards" -> "Flip the card — capture the BACK"
-            batchMode -> "Batch — keep capturing, then Done"
-            else -> "Fit the page in frame, then tap the shutter" }
+        camPromptRef?.text = camPromptText()
+        camGuideRef?.visibility =
+            if (camMode == "Book") View.VISIBLE else View.GONE
         camBadgeRef?.apply {
             text = "${pages.size} page${if (pages.size == 1) "" else "s"}"
             visibility = if (batchMode || camBatchAdded > 0)
@@ -3344,6 +3536,7 @@ class MainActivity : Activity() {
             "Quality: $exportQuality (tap HD to switch)",
             "Page size: $camPageSize",
             "Filter: $camFilter",
+            "Auto-capture: ${if (autoCapture) "On" else "Off"}",
             "Use camera app instead")
         GlassAlertBuilder().setTitle("Camera settings")
             .setItems(items) { _, which ->
@@ -3360,7 +3553,13 @@ class MainActivity : Activity() {
                             .setItems(filters) { _, i ->
                                 camFilter = filters[i]; saveSaved()
                                 toast("Filter $camFilter") }.show() }
-                    3 -> { closeCamera2(); camStage = 0; launchCameraIntent() }
+                    3 -> { autoCapture = !autoCapture; saveSaved()
+                        if (!autoCapture) cancelCountdown()
+                        refreshCameraChrome()
+                        if (autoCapture) startAutoCaptureLoop()
+                        toast(if (autoCapture) "Auto-capture on"
+                            else "Auto-capture off") }
+                    4 -> { closeCamera2(); camStage = 0; launchCameraIntent() }
                 }
             }.show()
     }
@@ -3372,6 +3571,9 @@ class MainActivity : Activity() {
     }
 
     private fun closeCamera2() {
+        autoHandler?.removeCallbacksAndMessages(null)
+        countdown = 0; stableFrames = 0; lastQuad = null
+        camTextureRef = null; camGuideRef = null
         try { captureSession?.close() } catch (_: Throwable) {}
         try { cameraDevice?.close() } catch (_: Throwable) {}
         try { imageReader?.close() } catch (_: Throwable) {}
@@ -3593,7 +3795,28 @@ class MainActivity : Activity() {
     /** One captured file from Camera2 or the camera-app intent. */
     private fun handleCaptured(file: File) {
         capturing = false
+        autoCooldownUntil = System.currentTimeMillis() + 3000L
         if (camMode == "ID Cards") { handleIdCapture(file); return }
+        if (camMode == "Book") { handleBookCapture(file); return }
+        if (camMode == "Sign" || camMode == "Smart Erase") {
+            val tool = if (camMode == "Sign") "Sign" else "Erase"
+            toast("Processing page…")
+            io.execute {
+                val page = CameraScan.processAutoToPage(this, file,
+                    camFilter, exportQuality, camPageSize, "Camera")
+                runOnUiThread {
+                    file.delete()
+                    if (page == null) {
+                        toast("Page could not be processed"); return@runOnUiThread }
+                    pages.add(page); selected = pages.lastIndex; camBatchAdded++
+                    Store.saveSession(this, pages)
+                    closeCamera2(); camStage = 0; screen = Screen.EDIT
+                    render()
+                    openAnnotate(selected, tool)
+                }
+            }
+            return
+        }
         if (batchMode) {
             toast("Processing page…")
             io.execute {
@@ -3612,6 +3835,32 @@ class MainActivity : Activity() {
         }
         closeCamera2(); camStage = 0
         beginPending(file, "Camera")
+    }
+
+    private fun handleBookCapture(file: File) {
+        toast("Splitting book spread into two pages…")
+        io.execute {
+            val added = CameraScan.processBookToPages(this, file,
+                camFilter, exportQuality, camPageSize)
+            runOnUiThread {
+                file.delete()
+                if (added.isEmpty()) {
+                    toast("Book spread could not be processed")
+                    if (camStage == 4) refreshCameraChrome()
+                    return@runOnUiThread }
+                pages.addAll(added); selected = pages.lastIndex
+                camBatchAdded += added.size
+                Store.saveSession(this, pages)
+                if (batchMode && camStage == 4) {
+                    refreshCameraChrome()
+                    toast("Two pages added — capture the next spread or Done")
+                } else {
+                    closeCamera2(); camStage = 0; screen = Screen.EDIT
+                    showBanner("Book spread split into left and right pages " +
+                        "(${pages.size} total).")
+                }
+            }
+        }
     }
 
     private fun handleIdCapture(file: File) {
@@ -3823,6 +4072,11 @@ class MainActivity : Activity() {
                 when {
                     captureMore && source == "Camera" -> openCameraMode(camMode)
                     galleryQueue.isNotEmpty() -> beginNextGallery()
+                    camMode == "Sign" || camMode == "Smart Erase" -> {
+                        camStage = 0; screen = Screen.EDIT; render()
+                        openAnnotate(selected,
+                            if (camMode == "Sign") "Sign" else "Erase")
+                    }
                     else -> {
                         camStage = 0; screen = Screen.EDIT
                         showBanner("Page added (${pages.size} total). " +
@@ -3885,6 +4139,18 @@ class MainActivity : Activity() {
             addView(divider())
             addView(sourceRow(R.drawable.ic_photo_library, "Gallery",
                 "Import existing photos", "") { launchGallery() })
+            addView(divider())
+            addView(sourceRow(R.drawable.ic_description, "Book scan",
+                "Open book spread, split into two pages", "") {
+                camStage = 0; openCameraMode("Book") })
+            addView(divider())
+            addView(sourceRow(R.drawable.ic_badge, "Sign a page",
+                "Capture or import, then place your signature", "") {
+                camStage = 0; openCameraMode("Sign") })
+            addView(divider())
+            addView(sourceRow(R.drawable.ic_delete_sweep, "Smart Erase",
+                "Capture or import, then cover parts of the page", "") {
+                camStage = 0; openCameraMode("Smart Erase") })
         })
         if (pages.isNotEmpty())
             col.addView(bigBtn("Export PDF · ${pages.size} " +
@@ -4188,6 +4454,21 @@ class MainActivity : Activity() {
                 page.deskew = 0f; page.scale = 1f; saveRender()
             })
         })
+        // Annotate + filter (v0.6.0): marks flatten into the page on Apply.
+        col.addView(card().apply {
+            addView(titleRow(R.drawable.ic_edit, "Annotate page ${selected + 1}"))
+            addView(bodyText("Sign, draw, erase, add text or a watermark. " +
+                "Preview first — Apply flattens it into the page.")
+                .apply { setPadding(0, dp(4), 0, 0) })
+            addView(actionRow(
+                smallBtn("Sign") { openAnnotate(selected, "Sign") },
+                smallBtn("Draw") { openAnnotate(selected, "Draw") },
+                smallBtn("Smart Erase") { openAnnotate(selected, "Erase") }))
+            addView(actionRow(
+                smallBtn("Add text") { openAnnotate(selected, "Text") },
+                smallBtn("Watermark") { openWatermark() },
+                smallBtn("Filter") { openPageFilter() }))
+        })
         // Save / export: one place, PDF first.
         col.addView(card().apply {
             addView(titleRow(R.drawable.ic_save, "Save / export ${pages.size} page(s)"))
@@ -4213,6 +4494,25 @@ class MainActivity : Activity() {
             addView(btn("Save JPEG pages to Downloads", false) { exportImages(png = false) })
             addView(btn("Save PNG pages to Downloads", false) { exportImages(png = true) })
             addView(btn("Save JPEG pages to a folder\u2026", false) { safSaveImages() })
+            addView(eyebrow("More exports"))
+            addView(actionRow(
+                smallBtn("Long image") { exportLongImage(png = false, share = false) },
+                smallBtn("Share long image") { exportLongImage(png = false, share = true) }))
+            addView(actionRow(
+                smallBtn("Save pages to gallery") { savePagesToGallery(png = false) },
+                smallBtn("Share pages as images") { sharePagesAsImages(png = false) }))
+            addView(bodyText("Pages as images is the PDF-to-images export " +
+                "for this document (gallery: Pictures/Xscanner, no " +
+                "storage permission needed).")
+                .apply { setPadding(0, dp(8), 0, 0) })
+            addView(actionRow(
+                smallBtn("Word .docx") { exportDocx(share = false) },
+                smallBtn("Share Word") { exportDocx(share = true) }))
+            addView(btn("Save Word to a folder\u2026", false) { safSaveDocx() })
+            addView(bodyText("Word export is image-based: each page is a " +
+                "picture in the .docx, with no OCR text (Extract Text is " +
+                "still coming in a later phase).")
+                .apply { setPadding(0, dp(8), 0, 0) })
             addView(btn("Clear document", false) {
                 GlassAlertBuilder()
                     .setTitle("Clear all pages?")
@@ -4491,104 +4791,789 @@ class MainActivity : Activity() {
         } catch (e: Exception) { toast("Share failed: ${e.message}") }
     }
 
+    // ---------- Annotate / watermark / filter (v0.6.0) ----------
+    private fun dialogShell(title: String): Pair<android.app.Dialog, LinearLayout> {
+        val dialog = android.app.Dialog(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(BG)
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+        }
+        col.addView(tv(title, 19f, INK, true))
+        val scroll = ScrollView(this).apply { addView(col) }
+        dialog.setContentView(scroll)
+        dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT)
+        return dialog to col
+    }
+    private val inkColors = listOf(
+        "Black" to "#111113", "Blue" to "#1D4ED8",
+        "Red" to "#DC2626", "Green" to "#15803D")
+
+    /** Sign / Draw / Erase / Add text on one page; flatten on Apply. */
+    private fun openAnnotate(index: Int, initialTool: String) {
+        if (pages.isEmpty()) { toast("No pages yet — scan or import first"); return }
+        val idx = index.coerceIn(0, pages.lastIndex)
+        val page = pages[idx]
+        busy = true; busyText = "Opening page…"; render()
+        io.execute {
+            val base = Store.renderPage(page, 2500, applyScale = false)
+            runOnUiThread {
+                busy = false; render()
+                if (base == null) {
+                    showBanner("This page could not be opened.", true)
+                    return@runOnUiThread }
+                showAnnotateDialog(idx, base, initialTool)
+            }
+        }
+    }
+
+    private fun showAnnotateDialog(idx: Int, base: Bitmap, initialTool: String) {
+        val (dialog, col) = dialogShell("Annotate page ${idx + 1}")
+        val view = AnnotateView(this, base, TEAL).apply {
+            tool = initialTool
+            background = glassBg(Color.WHITE, 1f, 14, BORDER)
+            contentDescription = "Page annotation canvas. Draw, erase, " +
+                "or drag the signature or text into place."
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(460))
+                .apply { topMargin = dp(12) }
+        }
+        col.addView(view)
+        col.addView(tv("Marks preview on the page. Nothing changes " +
+            "until you tap Apply; Undo and Cancel are safe.",
+            12f, MUTED).apply { setPadding(0, dp(8), 0, 0) })
+        var colorName = "Black"
+        var widthName = "Medium"
+        var textValue = ""
+        var textSizeName = "Medium"
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL }
+        fun applyPen() {
+            view.penColor = Color.parseColor(
+                inkColors.first { it.first == colorName }.second)
+            view.penWidthFrac = when (widthName) {
+                "Thin" -> 0.003f; "Thick" -> 0.012f; else -> 0.006f }
+        }
+        fun rebuildControls() {
+            controls.removeAllViews()
+            when (view.tool) {
+                "Draw", "Erase" -> {
+                    if (view.tool == "Draw") {
+                        controls.addView(eyebrow("Pen colour"))
+                        controls.addView(chipRow(inkColors.map { it.first },
+                            colorName) { colorName = it; applyPen(); rebuildControls() })
+                    } else controls.addView(bodyText(
+                        "Smart Erase covers with a white brush — paint over " +
+                        "the part to remove.").apply { setPadding(0, dp(10), 0, 0) })
+                    controls.addView(eyebrow("Brush width"))
+                    controls.addView(chipRow(listOf("Thin", "Medium", "Thick"),
+                        widthName) { widthName = it; applyPen(); rebuildControls() })
+                }
+                "Sign" -> {
+                    controls.addView(bodyText(
+                        "Place your signature, drag it into position, and " +
+                        "drag the corner dot to resize.")
+                        .apply { setPadding(0, dp(10), 0, 0) })
+                    if (Store.loadSignature(this) != null)
+                        controls.addView(btn("Use saved signature") {
+                            Store.loadSignature(this)?.let { sig ->
+                                view.addItem(AnnotateView.Placed("sign",
+                                    0.5f, 0.82f, 0.42f, bitmap = sig)) }
+                        })
+                    controls.addView(btn("Draw new signature", false) {
+                        showSignaturePad { sig ->
+                            view.addItem(AnnotateView.Placed("sign",
+                                0.5f, 0.82f, 0.42f, bitmap = sig)) }
+                    })
+                    if (Store.loadSignature(this) != null)
+                        controls.addView(btn("Delete saved signature", false) {
+                            Store.clearSignature(this); rebuildControls()
+                            toast("Saved signature deleted") })
+                }
+                "Text" -> {
+                    controls.addView(field("Text to add", textValue,
+                        "e.g. Approved") { textValue = it })
+                    controls.addView(eyebrow("Text colour"))
+                    controls.addView(chipRow(inkColors.map { it.first },
+                        colorName) { colorName = it; applyPen(); rebuildControls() })
+                    controls.addView(eyebrow("Text size"))
+                    controls.addView(chipRow(listOf("Small", "Medium", "Large"),
+                        textSizeName) { textSizeName = it; rebuildControls() })
+                    controls.addView(btn("Add text to page") {
+                        if (textValue.isBlank()) toast("Type the text first")
+                        else view.addItem(AnnotateView.Placed("text",
+                            0.5f, 0.5f, 0.7f, text = textValue.trim(),
+                            color = view.penColor,
+                            textFrac = when (textSizeName) {
+                                "Small" -> 0.03f; "Large" -> 0.07f; else -> 0.045f }))
+                    })
+                    controls.addView(bodyText(
+                        "Drag the text into place; corner dot resizes its box.")
+                        .apply { setPadding(0, dp(8), 0, 0) })
+                }
+            }
+        }
+        val toolRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL }
+        fun rebuildTools() {
+            toolRow.removeAllViews()
+            listOf("Sign", "Draw", "Erase", "Text").forEach { t ->
+                val sel = view.tool == t
+                toolRow.addView(TextView(this).apply {
+                    text = if (t == "Text") "Add text" else t
+                    textSize = 13f; gravity = Gravity.CENTER
+                    setTextColor(if (sel) BG else MUTED)
+                    if (sel) typeface = Typeface.create(
+                        "sans-serif-medium", Typeface.NORMAL)
+                    background = if (sel) glassBg(INK, 1f, 999)
+                        else glassBg(BG, 1f, 999, BORDER)
+                    setCompoundDrawables(iconDrawable(actionIcon(
+                        if (t == "Text") "add text" else t),
+                        if (sel) BG else MUTED, 16), null, null, null)
+                    compoundDrawablePadding = dp(5)
+                    minHeight = dp(48)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    contentDescription = text.toString() +
+                        if (sel) ", selected" else ""
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        .apply { rightMargin = dp(6) }
+                    setOnClickListener {
+                        view.tool = t; rebuildTools(); rebuildControls() }
+                })
+            }
+        }
+        applyPen(); rebuildTools(); rebuildControls()
+        col.addView(toolRow.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) } })
+        col.addView(controls)
+        col.addView(actionRow(
+            smallBtn("Undo") { view.undo() },
+            smallBtn("Cancel") { dialog.dismiss() }))
+        col.addView(bigBtn("Apply to page") {
+            if (!view.hasMarks()) { toast("Add a mark first, or Cancel"); return@bigBtn }
+            val flat = try { view.flatten() } catch (e: Throwable) {
+                toast("Could not apply: ${e.message}"); return@bigBtn }
+            dialog.dismiss()
+            busy = true; busyText = "Saving page…"; render()
+            io.execute {
+                try {
+                    val fresh = Store.replacePageBitmap(
+                        this, pages, idx, flat, exportQuality)
+                    runOnUiThread {
+                        pages[idx] = fresh; selected = idx
+                        Store.saveSession(this, pages)
+                        busy = false; screen = Screen.EDIT
+                        showBanner("Annotation saved on page ${idx + 1}.")
+                    }
+                } catch (e: Throwable) {
+                    runOnUiThread { busy = false
+                        showBanner("Save failed: ${e.message}", true) }
+                } finally { if (!flat.isRecycled) flat.recycle() }
+            }
+        })
+        dialog.setOnDismissListener {
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (!base.isRecycled) base.recycle() }, 400L) }
+        dialog.show()
+    }
+
+    private fun showSignaturePad(onDone: (Bitmap) -> Unit) {
+        val (dialog, col) = dialogShell("Draw your signature")
+        val pad = SignaturePadView(this, Color.parseColor("#111113")).apply {
+            background = glassBg(Color.WHITE, 1f, 14, BORDER)
+            contentDescription = "Signature pad. Draw with your finger."
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(220))
+                .apply { topMargin = dp(12) }
+        }
+        col.addView(pad)
+        col.addView(actionRow(
+            smallBtn("Clear") { pad.clearPad() },
+            smallBtn("Cancel") { dialog.dismiss() }))
+        col.addView(bigBtn("Save & place signature") {
+            if (pad.isEmpty) { toast("Draw your signature first"); return@bigBtn }
+            val sig = pad.toBitmap()
+            io.execute { try { Store.saveSignature(this, sig) }
+                catch (_: Throwable) {} }
+            dialog.dismiss()
+            onDone(sig)
+            toast("Signature saved for reuse on this phone")
+        })
+        dialog.show()
+    }
+
+    /** Diagonal watermark: text, opacity, this page or all pages. */
+    private fun openWatermark() {
+        if (pages.isEmpty()) { toast("No pages yet"); return }
+        val idx = selected.coerceIn(0, pages.lastIndex)
+        var wmText = "CONFIDENTIAL"
+        var opacity = 22
+        var scope = "This page"
+        val (dialog, col) = dialogShell("Watermark")
+        val preview = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            background = glassBg(CARD, 1f, 14, BORDER)
+            contentDescription = "Watermark preview"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300))
+                .apply { topMargin = dp(12) }
+        }
+        col.addView(preview)
+        var previewBase: Bitmap? = null
+        var previewShown: Bitmap? = null
+        fun refreshPreview() {
+            val baseBmp = previewBase ?: return
+            val shown = Annotate.watermark(baseBmp, wmText, opacity / 100f)
+            previewShown?.let { if (!it.isRecycled) it.recycle() }
+            previewShown = shown; preview.setImageBitmap(shown)
+        }
+        io.execute {
+            val bmp = Store.renderPage(pages[idx], 700, applyScale = false)
+            runOnUiThread {
+                previewBase = bmp; refreshPreview() }
+        }
+        col.addView(field("Watermark text", wmText, "CONFIDENTIAL") {
+            wmText = it })
+        col.addView(eyebrow("Opacity"))
+        val opacityLabel = tv("$opacity%", 13.5f, MUTED)
+        col.addView(opacityLabel)
+        col.addView(SeekBar(this).apply {
+            max = 85; progress = opacity - 5; minimumHeight = dp(48)
+            progressTintList = ColorStateList.valueOf(INK)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, u: Boolean) {
+                    opacity = p + 5; opacityLabel.text = "$opacity%"
+                    if (u) refreshPreview() }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) { refreshPreview() }
+            })
+        })
+        col.addView(btn("Refresh preview", false) { refreshPreview() })
+        col.addView(eyebrow("Apply to"))
+        val scopeBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL }
+        fun rebuildScope() {
+            scopeBox.removeAllViews()
+            scopeBox.addView(chipRow(listOf("This page", "All pages"), scope) {
+                scope = it; rebuildScope() })
+        }
+        rebuildScope(); col.addView(scopeBox)
+        col.addView(actionRow(smallBtn("Cancel") { dialog.dismiss() }))
+        col.addView(bigBtn("Apply watermark") {
+            if (wmText.isBlank()) { toast("Type the watermark text"); return@bigBtn }
+            val text = wmText.trim(); val op = opacity / 100f
+            val targets = if (scope == "All pages") pages.indices.toList()
+                else listOf(idx)
+            dialog.dismiss()
+            busy = true; busyText = "Applying watermark…"; render()
+            io.execute {
+                try {
+                    targets.forEach { i ->
+                        val bmp = Store.renderPage(pages[i], 2500,
+                            applyScale = false) ?: return@forEach
+                        try {
+                            val marked = Annotate.watermark(bmp, text, op)
+                            try {
+                                val fresh = Store.replacePageBitmap(
+                                    this, pages, i, marked, exportQuality)
+                                runOnUiThread { pages[i] = fresh }
+                            } finally { marked.recycle() }
+                        } finally { bmp.recycle() }
+                    }
+                    runOnUiThread {
+                        Store.saveSession(this, pages); busy = false
+                        screen = Screen.EDIT
+                        showBanner("Watermark applied to " +
+                            "${targets.size} page(s).") }
+                } catch (e: Throwable) {
+                    runOnUiThread { busy = false
+                        showBanner("Watermark failed: ${e.message}", true) }
+                }
+            }
+        })
+        dialog.setOnDismissListener {
+            previewBase?.let { if (!it.isRecycled) it.recycle() }
+            previewShown?.let { if (!it.isRecycled) it.recycle() } }
+        dialog.show()
+    }
+
+    private fun bitmapPixels(bmp: Bitmap): IntArray {
+        val px = IntArray(bmp.width * bmp.height)
+        bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+        return px
+    }
+
+    /** Apply one of the 11 filters to the selected page, live preview. */
+    private fun openPageFilter() {
+        if (pages.isEmpty()) { toast("No pages yet"); return }
+        val idx = selected.coerceIn(0, pages.lastIndex)
+        busy = true; busyText = "Opening page…"; render()
+        io.execute {
+            val base = Store.renderPage(pages[idx], 2500, applyScale = false)
+            runOnUiThread {
+                busy = false; render()
+                if (base == null) {
+                    showBanner("This page could not be opened.", true)
+                    return@runOnUiThread }
+                val (dialog, col) = dialogShell("Filter page ${idx + 1}")
+                val (sw, sh) = DocProcess.scaledDims(base.width, base.height, 800)
+                val small = Bitmap.createScaledBitmap(base, sw, sh, true)
+                val preview = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    background = glassBg(CARD, 1f, 14, BORDER)
+                    contentDescription = "Filter preview"
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(340))
+                        .apply { topMargin = dp(12) }
+                }
+                col.addView(preview)
+                var shown: Bitmap? = null
+                fun refresh() {
+                    io.execute {
+                        val px = DocProcess.applyFilter(
+                            bitmapPixels(small), sw, sh, camFilter)
+                        val bmp = Bitmap.createBitmap(px, sw, sh,
+                            Bitmap.Config.ARGB_8888)
+                        runOnUiThread {
+                            shown?.let { if (!it.isRecycled) it.recycle() }
+                            shown = bmp; preview.setImageBitmap(bmp)
+                            preview.contentDescription =
+                                "Page preview with $camFilter filter" }
+                    }
+                }
+                val chipsBox = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL }
+                fun rebuildChips() {
+                    chipsBox.removeAllViews()
+                    chipsBox.addView(eyebrow("Filter"))
+                    chipsBox.addView(chipRow(DocProcess.FILTERS, camFilter) {
+                        camFilter = it; saveSaved(); rebuildChips(); refresh() })
+                }
+                rebuildChips(); col.addView(chipsBox); refresh()
+                col.addView(actionRow(smallBtn("Cancel") { dialog.dismiss() }))
+                col.addView(bigBtn("Apply $camFilter filter") {
+                    val filter = camFilter
+                    dialog.dismiss()
+                    busy = true; busyText = "Applying filter…"; render()
+                    io.execute {
+                        try {
+                            val px = DocProcess.applyFilter(
+                                bitmapPixels(base), base.width, base.height, filter)
+                            val out = Bitmap.createBitmap(px, base.width,
+                                base.height, Bitmap.Config.ARGB_8888)
+                            try {
+                                val fresh = Store.replacePageBitmap(
+                                    this, pages, idx, out, exportQuality)
+                                runOnUiThread {
+                                    pages[idx] = fresh; selected = idx
+                                    Store.saveSession(this, pages); busy = false
+                                    screen = Screen.EDIT
+                                    showBanner("$filter filter applied to " +
+                                        "page ${idx + 1}.") }
+                            } finally { out.recycle() }
+                        } catch (e: Throwable) {
+                            runOnUiThread { busy = false
+                                showBanner("Filter failed: ${e.message}", true) }
+                        } finally { if (!base.isRecycled) base.recycle() }
+                    }
+                })
+                dialog.setOnDismissListener {
+                    if (!small.isRecycled && small !== base) small.recycle()
+                    shown?.let { if (!it.isRecycled) it.recycle() }
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        if (!base.isRecycled) base.recycle() }, 600L) }
+                dialog.show()
+            }
+        }
+    }
+
+    // ---------- v0.6.0 exports ----------
+    private fun shareMultiple(files: List<File>, mime: String) {
+        try {
+            val dir = File(cacheDir, "shared").apply { mkdirs() }
+            val uris = ArrayList<Uri>()
+            files.forEach { f ->
+                val copy = File(dir, f.name); f.copyTo(copy, overwrite = true)
+                uris.add(Uri.parse(
+                    "content://com.bishalaryal.xscanner.share/${copy.name}")) }
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mime
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }, "Share pages"))
+        } catch (e: Exception) { toast("Share failed: ${e.message}") }
+    }
+
+    private fun exportLongImage(png: Boolean, share: Boolean) {
+        if (busy || pages.isEmpty()) return
+        busy = true; busyText = "Stitching long image…"; render()
+        val snapshot = pages.toList()
+        io.execute {
+            try {
+                val file = Store.exportLongImage(
+                    this, snapshot, exportBase(), png, exportQuality)
+                Store.addHistory(this, Store.HistoryEntry(
+                    System.currentTimeMillis(), docSourceLabel(snapshot),
+                    snapshot.size, if (png) "PNG" else "JPEG",
+                    file.absolutePath, exportBase() + "_long"))
+                val mime = if (png) "image/png" else "image/jpeg"
+                if (share) runOnUiThread {
+                    busy = false; render(); shareFile(file, mime) }
+                else {
+                    val where = Store.saveToDownloads(this, file, mime)
+                    runOnUiThread { busy = false
+                        showBanner("Long image saved to $where " +
+                            "(${Store.humanSize(file.length())})") }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false
+                    showBanner("Long image failed: ${e.message}", true) }
+            }
+        }
+    }
+
+    /** PDF-to-images for the current document: pages as gallery images. */
+    private fun savePagesToGallery(png: Boolean) {
+        if (busy || pages.isEmpty()) return
+        busy = true; busyText = "Saving pages to gallery…"; render()
+        val snapshot = pages.toList()
+        io.execute {
+            try {
+                val files = Store.exportImages(
+                    this, snapshot, exportBase(), png, exportQuality)
+                val saved = Store.saveImagesToGallery(this, files, png)
+                Store.addHistory(this, Store.HistoryEntry(
+                    System.currentTimeMillis(), docSourceLabel(snapshot),
+                    snapshot.size, if (png) "PNG" else "JPEG",
+                    files.firstOrNull()?.absolutePath ?: "", exportBase()))
+                runOnUiThread { busy = false
+                    showBanner("$saved page image(s) saved to gallery " +
+                        "(Pictures/Xscanner)") }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false
+                    showBanner("Gallery save failed: ${e.message}", true) }
+            }
+        }
+    }
+
+    private fun sharePagesAsImages(png: Boolean) {
+        if (busy || pages.isEmpty()) return
+        busy = true; busyText = "Preparing page images…"; render()
+        val snapshot = pages.toList()
+        io.execute {
+            try {
+                val files = Store.exportImages(
+                    this, snapshot, exportBase(), png, exportQuality)
+                Store.addHistory(this, Store.HistoryEntry(
+                    System.currentTimeMillis(), docSourceLabel(snapshot),
+                    snapshot.size, if (png) "PNG" else "JPEG",
+                    files.firstOrNull()?.absolutePath ?: "", exportBase()))
+                runOnUiThread { busy = false; render()
+                    shareMultiple(files, if (png) "image/png" else "image/jpeg") }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false
+                    showBanner("Share failed: ${e.message}", true) }
+            }
+        }
+    }
+
+    private val docxMime =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    private fun exportDocx(share: Boolean) {
+        if (busy || pages.isEmpty()) return
+        busy = true; busyText = "Building Word file…"; render()
+        val snapshot = pages.toList()
+        io.execute {
+            try {
+                val file = Store.exportDocx(
+                    this, snapshot, exportBase(), exportQuality)
+                Store.addHistory(this, Store.HistoryEntry(
+                    System.currentTimeMillis(), docSourceLabel(snapshot),
+                    snapshot.size, "DOCX", file.absolutePath, exportBase()))
+                if (share) runOnUiThread {
+                    busy = false; render(); shareFile(file, docxMime) }
+                else {
+                    val where = Store.saveToDownloads(this, file, docxMime)
+                    runOnUiThread { busy = false
+                        showBanner("Word file (image-based, no OCR text) " +
+                            "saved to $where (${Store.humanSize(file.length())})") }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false
+                    showBanner("Word export failed: ${e.message}", true) }
+            }
+        }
+    }
+    private fun safSaveDocx() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                type = docxMime; addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_TITLE, exportBase() + ".docx")
+            }, REQ_SAF_DOCX)
+        } catch (e: Exception) {
+            showBanner("No file picker available: ${e.message}", true) }
+    }
+
     // ---------- History ----------
     private fun historyScreen(col: LinearLayout) {
-        val hist = Store.loadHistory(this)
         col.addView(screenTitle("History"))
-        col.addView(lede("Exports saved on this phone."))
-        if (hist.isEmpty()) {
-            col.addView(card().apply {
-                val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                
-                val texts = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
-                    layoutParams = LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-                row.addView(iconTile(R.drawable.ic_history, MUTED, CARD, 48))
-                texts.addView(tv("No exports yet", 16f, INK, true))
-                texts.addView(bodyText("PDF and image exports will appear here.")
+        col.addView(lede("Exports saved on this phone — organise with " +
+            "folders and tags."))
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL }
+        // Search name / tags / folder, live.
+        col.addView(EditText(this).apply {
+            hint = "Search name, tag or folder"; setText(histQuery)
+            setCompoundDrawables(iconDrawable(R.drawable.ic_search, MUTED, 20),
+                null, null, null)
+            compoundDrawablePadding = dp(10)
+            textSize = 14f; setTextColor(INK); setHintTextColor(MUTED)
+            background = glassBg(CARD, 1f, 12, BORDER)
+            setPadding(dp(14), dp(12), dp(14), dp(12)); minHeight = dp(52)
+            inputType = InputType.TYPE_CLASS_TEXT
+            contentDescription = "Search history by name, tag or folder"
+            addTextChangedListener(object : TextWatcher {
+                override fun afterTextChanged(s: Editable?) {
+                    histQuery = s?.toString() ?: ""; historyRows(listBox) }
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            })
+        })
+        val folders = Store.loadFolders(this)
+        col.addView(eyebrow("Folder"))
+        col.addView(chipRow(listOf("All", "Unfiled") + folders,
+            if (histFolder.isEmpty()) "All" else histFolder) {
+            histFolder = if (it == "All") "" else it; render() })
+        val tags = Store.allTags(this)
+        if (tags.isNotEmpty()) {
+            col.addView(eyebrow("Tag"))
+            col.addView(chipRow(listOf("All tags") + tags,
+                if (histTag.isEmpty()) "All tags" else histTag) {
+                histTag = if (it == "All tags") "" else it; render() })
+        }
+        col.addView(eyebrow("Sort"))
+        col.addView(chipRow(DocProcess.SORTS, histSort) {
+            histSort = it; render() })
+        col.addView(actionRow(
+            smallBtn("New folder") { newFolderDialog() },
+            smallBtn("Manage folders") { manageFoldersDialog() }))
+        col.addView(divider())
+        historyRows(listBox)
+        col.addView(listBox)
+        if (Store.loadHistory(this).isNotEmpty())
+            col.addView(btn("Clear history", false) {
+                GlassAlertBuilder()
+                    .setTitle("Clear all history?")
+                    .setMessage("All exports in history and app storage will be " +
+                        "deleted. Copies saved elsewhere stay.")
+                    .setPositiveButton("Clear") { _, _ ->
+                        Store.clearHistory(this@MainActivity); render() }
+                    .setNegativeButton("Cancel", null).show()
+            }.apply { setTextColor(RED) })
+    }
+
+    private fun historyRows(container: LinearLayout) {
+        container.removeAllViews()
+        val all = Store.loadHistory(this)
+        if (all.isEmpty()) {
+            container.addView(card().apply {
+                addView(iconTile(R.drawable.ic_history, MUTED, CARD, 48))
+                addView(tv("No exports yet", 16f, INK, true)
+                    .apply { setPadding(0, dp(10), 0, 0) })
+                addView(bodyText("PDF and image exports will appear here. " +
+                    "Then file them into folders and add tags.")
                     .apply { setPadding(0, dp(2), 0, 0) })
-                row.addView(texts); addView(row)
             }); return
         }
-        col.addView(divider())
+        val metas = all.map { h ->
+            DocProcess.LibraryDoc(
+                h.name.ifBlank { File(h.file).nameWithoutExtension },
+                h.folder, h.tags, h.time,
+                if (File(h.file).exists()) File(h.file).length() else 0L,
+                h.pages) }
+        val kept = DocProcess.filterLibrary(metas, histQuery, histFolder,
+            histTag, histSort)
+        val hist = kept.map { meta ->
+            all.first { it.time == meta.time &&
+                it.name.ifBlank { File(it.file).nameWithoutExtension } == meta.name } }
+        if (hist.isEmpty()) {
+            container.addView(tv("No documents match this search / filter.",
+                14f, MUTED).apply { setPadding(0, dp(20), 0, dp(20)) })
+            return
+        }
         val gen = ++editGen
         val newBitmaps = mutableListOf<Bitmap>()
         recycleLater(shownBitmaps.toList()); shownBitmaps = newBitmaps
-        col.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            hist.forEachIndexed { i, h ->
-                if (i > 0) addView(divider())
-                val f = File(h.file)
-                val displayName = h.name.ifBlank { f.nameWithoutExtension }
-                val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(12), 0, dp(12)); minimumHeight = dp(64) }
-                // Thumbnail (async, downsampled) or format badge fallback.
-                val thumb = ImageView(this@MainActivity).apply {
-                    setImageResource(if (h.format == "PDF")
-                        R.drawable.ic_picture_as_pdf else R.drawable.ic_image)
-                    setColorFilter(MUTED); setPadding(dp(10), dp(14), dp(10), dp(14))
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    background = glassBg(CARD, 1f, 8, BORDER)
-                    contentDescription = "$displayName thumbnail"
-                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(60))
-                }
-                row.addView(thumb)
-                if (f.exists()) io.execute {
-                    val bmp = Store.historyThumb(h)
-                    if (bmp != null) runOnUiThread {
-                        if (gen == editGen && !isFinishing && !isDestroyed) {
-                            newBitmaps.add(bmp); thumb.setPadding(0, 0, 0, 0)
-                            thumb.clearColorFilter(); thumb.setImageBitmap(bmp)
-                        } else if (!bmp.isRecycled) bmp.recycle()
-                    }
-                }
-                val texts = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
-                    layoutParams = LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-                texts.addView(tv(displayName, 14.5f, INK, true).apply {
-                    setSingleLine(true)
-                    ellipsize = android.text.TextUtils.TruncateAt.END })
-                texts.addView(tv("${h.format} \u00B7 ${h.pages} page${if (h.pages == 1) "" else "s"}" +
-                    (if (f.exists()) " \u00B7 ${Store.humanSize(f.length())}" else " \u00B7 file missing") +
-                    " \u00B7 ${h.scanner}", 12.5f, MUTED))
-                texts.addView(tv(Store.humanTime(h.time), 12.5f, MUTED))
-                row.addView(texts)
-                addView(row)
-                val mime = when (h.format) { "PDF" -> "application/pdf"
-                    "PNG" -> "image/png"; else -> "image/jpeg" }
-                addView(actionRow(
-                    smallBtn("Share") { if (f.exists()) shareFile(f, mime)
-                        else showBanner("File no longer in app storage.", true) },
-                    smallBtn("Open") { if (f.exists()) openFile(f, mime)
-                        else showBanner("File no longer in app storage.", true) },
-                    smallBtn("Rename") { renameHistoryDialog(h, displayName) },
-                    smallBtn("Delete", destructive = true) {
-                        GlassAlertBuilder()
-                            .setTitle("Delete this export?")
-                            .setMessage("$displayName (${h.format}) will be removed " +
-                                "from history and app storage. Copies you saved " +
-                                "elsewhere stay.")
-                            .setPositiveButton("Delete") { _, _ ->
-                                Store.deleteHistory(this@MainActivity, h); render()
-                                toast("Export deleted") }
-                            .setNegativeButton("Cancel", null).show()
-                    }))
+        hist.forEachIndexed { i, h ->
+            if (i > 0) container.addView(divider())
+            val f = File(h.file)
+            val displayName = h.name.ifBlank { f.nameWithoutExtension }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(12), 0, dp(12)); minimumHeight = dp(64) }
+            val thumb = ImageView(this).apply {
+                setImageResource(when (h.format) {
+                    "PDF" -> R.drawable.ic_picture_as_pdf
+                    "DOCX" -> R.drawable.ic_description
+                    else -> R.drawable.ic_image })
+                setColorFilter(MUTED); setPadding(dp(10), dp(14), dp(10), dp(14))
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = glassBg(CARD, 1f, 8, BORDER)
+                contentDescription = "$displayName thumbnail"
+                layoutParams = LinearLayout.LayoutParams(dp(48), dp(60))
             }
-        })
-        col.addView(btn("Clear history", false) {
-            GlassAlertBuilder()
-                .setTitle("Clear all history?")
-                .setMessage("All exports in history and app storage will be " +
-                    "deleted. Copies saved elsewhere stay.")
-                .setPositiveButton("Clear") { _, _ ->
-                    Store.clearHistory(this@MainActivity); render() }
-                .setNegativeButton("Cancel", null).show()
-        }.apply { setTextColor(RED) })
+            row.addView(thumb)
+            if (f.exists() && h.format != "DOCX") io.execute {
+                val bmp = Store.historyThumb(h)
+                if (bmp != null) runOnUiThread {
+                    if (gen == editGen && !isFinishing && !isDestroyed) {
+                        newBitmaps.add(bmp); thumb.setPadding(0, 0, 0, 0)
+                        thumb.clearColorFilter(); thumb.setImageBitmap(bmp)
+                    } else if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+            texts.addView(tv(displayName, 14.5f, INK, true).apply {
+                setSingleLine(true)
+                ellipsize = android.text.TextUtils.TruncateAt.END })
+            texts.addView(tv("${h.format} \u00B7 ${h.pages} page${if (h.pages == 1) "" else "s"}" +
+                (if (f.exists()) " \u00B7 ${Store.humanSize(f.length())}" else " \u00B7 file missing") +
+                " \u00B7 ${h.scanner}", 12.5f, MUTED))
+            texts.addView(tv(Store.humanTime(h.time) +
+                " \u00B7 " + h.folder.ifBlank { "Unfiled" } +
+                if (h.tags.isNotEmpty())
+                    " \u00B7 " + h.tags.joinToString(", ") { "#$it" } else "",
+                12.5f, MUTED))
+            row.addView(texts)
+            container.addView(row)
+            val mime = when (h.format) { "PDF" -> "application/pdf"
+                "PNG" -> "image/png"; "DOCX" -> docxMime; else -> "image/jpeg" }
+            container.addView(actionRow(
+                smallBtn("Share") { if (f.exists()) shareFile(f, mime)
+                    else showBanner("File no longer in app storage.", true) },
+                smallBtn("Open") { if (f.exists()) openFile(f, mime)
+                    else showBanner("File no longer in app storage.", true) },
+                smallBtn("Rename") { renameHistoryDialog(h, displayName) },
+                smallBtn("Delete", destructive = true) {
+                    GlassAlertBuilder()
+                        .setTitle("Delete this export?")
+                        .setMessage("$displayName (${h.format}) will be removed " +
+                            "from history and app storage. Copies you saved " +
+                            "elsewhere stay.")
+                        .setPositiveButton("Delete") { _, _ ->
+                            Store.deleteHistory(this@MainActivity, h); render()
+                            toast("Export deleted") }
+                        .setNegativeButton("Cancel", null).show()
+                }))
+            container.addView(actionRow(
+                smallBtn("Folder") { assignFolderDialog(h, displayName) },
+                smallBtn("Tags") { editTagsDialog(h, displayName) }))
+        }
     }
+
+    private fun textInputDialog(title: String, initial: String, hint: String,
+                                positive: String, onOk: (String) -> Unit) {
+        val input = EditText(this).apply {
+            setText(initial); setSelection(text.length); textSize = 15f
+            setTextColor(INK); this.hint = hint
+            background = glassBg(BG, 1f, 12, BORDER)
+            setPadding(dp(14), dp(12), dp(14), dp(12)); minHeight = dp(52)
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
+        GlassAlertBuilder().setTitle(title).setView(wrap)
+            .setPositiveButton(positive) { _, _ -> onOk(input.text.toString()) }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun newFolderDialog() {
+        textInputDialog("New folder", "", "Folder name", "Create") { raw ->
+            if (Store.createFolder(this, raw)) {
+                histFolder = raw.trim(); render(); toast("Folder created")
+            } else toast("Folder name is blank, reserved, or already exists")
+        }
+    }
+
+    private fun manageFoldersDialog() {
+        val folders = Store.loadFolders(this)
+        if (folders.isEmpty()) {
+            toast("No folders yet — create one first"); return }
+        GlassAlertBuilder().setTitle("Manage folders")
+            .setItems(folders.toTypedArray()) { _, i ->
+                val folder = folders[i]
+                GlassAlertBuilder().setTitle(folder)
+                    .setItems(arrayOf("Rename folder", "Delete folder")) { _, which ->
+                        if (which == 0) {
+                            textInputDialog("Rename folder", folder,
+                                "Folder name", "Rename") { raw ->
+                                if (Store.renameFolder(this, folder, raw)) {
+                                    if (histFolder == folder)
+                                        histFolder = raw.trim()
+                                    render(); toast("Folder renamed")
+                                } else toast("That name cannot be used")
+                            }
+                        } else {
+                            GlassAlertBuilder()
+                                .setTitle("Delete folder \"$folder\"?")
+                                .setMessage("Documents in it become Unfiled. " +
+                                    "No document is deleted.")
+                                .setPositiveButton("Delete") { _, _ ->
+                                    Store.deleteFolder(this, folder)
+                                    if (histFolder == folder) histFolder = ""
+                                    render(); toast("Folder deleted")
+                                }
+                                .setNegativeButton("Cancel", null).show()
+                        }
+                    }.show()
+            }.show()
+    }
+
+    private fun assignFolderDialog(h: Store.HistoryEntry, displayName: String) {
+        val folders = Store.loadFolders(this)
+        val options = (listOf("Unfiled") + folders + "New folder…").toTypedArray()
+        GlassAlertBuilder().setTitle("Folder for $displayName")
+            .setItems(options) { _, i ->
+                when {
+                    options[i] == "New folder…" ->
+                        textInputDialog("New folder", "", "Folder name",
+                            "Create & file") { raw ->
+                            if (Store.createFolder(this, raw)) {
+                                Store.updateHistory(this, h) {
+                                    it.copy(folder = raw.trim()) }
+                                render(); toast("Filed in ${raw.trim()}")
+                            } else toast("Folder name cannot be used")
+                        }
+                    options[i] == "Unfiled" -> {
+                        Store.updateHistory(this, h) { it.copy(folder = "") }
+                        render(); toast("Moved to Unfiled") }
+                    else -> {
+                        Store.updateHistory(this, h) {
+                            it.copy(folder = options[i]) }
+                        render(); toast("Filed in ${options[i]}") }
+                }
+            }.show()
+    }
+
+    private fun editTagsDialog(h: Store.HistoryEntry, displayName: String) {
+        textInputDialog("Tags for $displayName", h.tags.joinToString(", "),
+            "e.g. tax, receipt, work", "Save tags") { raw ->
+            val tags = DocProcess.parseTags(raw)
+            Store.updateHistory(this, h) { it.copy(tags = tags) }
+            render()
+            toast(if (tags.isEmpty()) "Tags cleared"
+                else "Tags: ${tags.joinToString(", ")}")
+        }
+    }
+
     private fun renameHistoryDialog(h: Store.HistoryEntry, current: String) {
         val input = EditText(this).apply {
             setText(current); setSelection(text.length); textSize = 15f

@@ -562,21 +562,21 @@ object Store {
         files.forEach { f ->
             if (Build.VERSION.SDK_INT >= 29) {
                 val values = ContentValues().apply {
-                    put(MediaStore.Images.DISPLAY_NAME, f.name)
-                    put(MediaStore.Images.MIME_TYPE,
+                    put(MediaStore.Images.Media.DISPLAY_NAME, f.name)
+                    put(MediaStore.Images.Media.MIME_TYPE,
                         if (png) "image/png" else "image/jpeg")
-                    put(MediaStore.Images.RELATIVE_PATH,
+                    put(MediaStore.Images.Media.RELATIVE_PATH,
                         Environment.DIRECTORY_PICTURES + "/Xscanner")
-                    put(MediaStore.Images.IS_PENDING, 1)
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
                 val uri = ctx.contentResolver.insert(
-                    MediaStore.Images.EXTERNAL_CONTENT_URI, values)
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 if (uri != null) {
                     try {
                         ctx.contentResolver.openOutputStream(uri)?.use { out ->
                             f.inputStream().use { it.copyTo(out) } }
                         values.clear()
-                        values.put(MediaStore.Images.IS_PENDING, 0)
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
                         ctx.contentResolver.update(uri, values, null, null)
                         saved++
                     } catch (_: Throwable) {
