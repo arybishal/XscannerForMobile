@@ -15,3 +15,5 @@ Location validation, DOCTYPE rejection, immediate cancel + DELETE,
 Not covered (needs hardware/phone): real scanner firmware quirks
 (only HP Color LaserJet MFP M283fdw proven), Android UI/Bitmap paths,
 SAF/print intents, TalkBack, large-font layout.
+
+`tests/PageDeleteTest.kt` — page delete/undo index logic (v0.7.3 thumbnail X badge): neighbour selection when the selected page is deleted, selection shift when an earlier page is deleted, last-page/empty state, out-of-range no-ops, undo restoring the same page object at the same index with the previous selection, and the file-cleanup gate that keeps a duplicated page's shared file alive.

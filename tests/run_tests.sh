@@ -26,3 +26,8 @@ java -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
   tests/UpdaterTest.kt
 java -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
   com.bishalaryal.xscanner.UpdaterTest
+"$KOTLINC" -classpath "$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
+  -d "$OUT" app/src/main/kotlin/com/bishalaryal/xscanner/PageDelete.kt \
+  tests/PageDeleteTest.kt
+java -cp "$OUT:$HOME/workspace/tools/kotlinc/lib/kotlin-stdlib.jar" \
+  com.bishalaryal.xscanner.PageDeleteTest
