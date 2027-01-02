@@ -301,6 +301,12 @@ Every version is published with full notes and the APK on the [Releases page](ht
 
 Issues and pull requests are welcome — especially **scanner compatibility reports** (brand, model, firmware, and the diagnostic log). See [CONTRIBUTING.md](CONTRIBUTING.md). For security reports, see [SECURITY.md](SECURITY.md).
 
+## Icons
+
+All icons are [Google Material Icons](https://fonts.google.com/icons)
+(Apache License 2.0), embedded as vector drawables — see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## License
 
 Xscanner For Mobile is open source under the [MIT License](LICENSE) — free to use, copy, modify and distribute, with the copyright notice kept. Copyright © 2026–2027 Bishal Aryal.
