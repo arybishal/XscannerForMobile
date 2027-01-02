@@ -57,7 +57,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.5.0"; const val REQ_IMPORT = 41
+    companion object { const val VERSION = "0.5.1"; const val REQ_IMPORT = 41
         const val REQ_SAF_PDF = 42; const val REQ_SAF_IMAGES = 43
         const val REQ_CAMERA = 44; const val REQ_GALLERY = 45
         const val REQ_FILES = 46; const val REQ_CAM_PERM = 47 }
@@ -301,7 +301,31 @@ class MainActivity : Activity() {
      *  window = tint + lens rim, never backdrop blur) and theme-true
      *  text colors, so dialogs match light/dark glass everywhere. */
     private inner class GlassAlertBuilder : AlertDialog.Builder(this@MainActivity) {
+        override fun setTitle(title: CharSequence?): AlertDialog.Builder {
+            val t = title?.toString()?.lowercase() ?: ""
+            setIcon(when {
+                "clear history" in t || "clear scan history" in t -> R.drawable.ic_delete_sweep
+            "delete" in t || "clear" in t -> R.drawable.ic_delete
+                "rename" in t -> R.drawable.ic_edit
+                "camera" in t -> R.drawable.ic_photo_camera
+                "page size" in t -> R.drawable.ic_photo_size_select_large
+                "filter" in t -> R.drawable.ic_auto_fix_high
+                "dpi" in t || "very high" in t -> R.drawable.ic_warning
+                "certificate" in t || "trust" in t -> R.drawable.ic_verified
+                "adf" in t || "feeder" in t -> R.drawable.ic_print
+                "rescan" in t -> R.drawable.ic_refresh
+                else -> R.drawable.ic_info
+            })
+            return super.setTitle(title)
+        }
         override fun show(): AlertDialog {
+            // Tint the Material dialog icon to theme ink.
+            try { val f = AlertDialog.Builder::class.java.getDeclaredField("mAlertParams")
+                f.isAccessible = true; val params = f.get(this)
+                val iconField = params.javaClass.getField("mIcon")
+                (iconField.get(params) as? android.graphics.drawable.Drawable)
+                    ?.mutate()?.setTint(INK)
+            } catch (_: Throwable) { /* icon tint is cosmetic */ }
             val d = super.show()
             try {
                 d.window?.setBackgroundDrawable(glassBg(BG, 1f, 20))
@@ -370,9 +394,91 @@ class MainActivity : Activity() {
             background = glassBg(CARD, 1f, 12, BORDER)
             layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
             addView(ImageView(this@MainActivity).apply {
-                setImageResource(icon); setColorFilter(MUTED)
-                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+                setImageResource(icon); setColorFilter(tint)
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
             })
+        }
+    /** Google Material icon (official vector path, Apache-2.0). */
+    private fun matIcon(icon: Int, tint: Int, sizeDp: Int = 24,
+                        desc: String? = null): ImageView =
+        ImageView(this).apply {
+            setImageResource(icon); setColorFilter(tint)
+            contentDescription = desc
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        }
+    private fun chevronIcon(): ImageView = matIcon(R.drawable.ic_chevron_right, MUTED, 22)
+    private fun iconDrawable(icon: Int, tint: Int, sizeDp: Int = 20) =
+        (getDrawable(icon)?.mutate())?.apply {
+            setTint(tint); setBounds(0, 0, dp(sizeDp), dp(sizeDp)) }
+    /** Material icon for any labelled action button, by its words. */
+    private fun actionIcon(label: String): Int {
+        val t = label.lowercase()
+        return when {
+            "clear history" in t || "clear scan history" in t -> R.drawable.ic_delete_sweep
+            "delete" in t || "clear" in t -> R.drawable.ic_delete
+            "share" in t -> R.drawable.ic_share
+            "print" in t -> R.drawable.ic_print
+            "download" in t || "install update" in t -> R.drawable.ic_download
+            "check for update" in t -> R.drawable.ic_system_update
+            "copy" in t -> R.drawable.ic_content_copy
+            "rename" in t -> R.drawable.ic_edit
+            "rotate left" in t -> R.drawable.ic_rotate_left
+            "rotate right" in t -> R.drawable.ic_rotate_right
+            "duplicate" in t -> R.drawable.ic_content_copy
+            "move left" in t -> R.drawable.ic_keyboard_arrow_left
+            "move right" in t -> R.drawable.ic_keyboard_arrow_right
+            "reset" in t -> R.drawable.ic_restart_alt
+            "full screen" in t -> R.drawable.ic_fullscreen
+            "rescan" in t || "retry" in t || "refresh" in t -> R.drawable.ic_refresh
+            "camera" in t || "capture" in t || "retake" in t -> R.drawable.ic_photo_camera
+            "gallery" in t || "import image" in t -> R.drawable.ic_photo_library
+            "import" in t -> R.drawable.ic_upload_file
+            "export pdf" in t || "save pdf" in t -> R.drawable.ic_picture_as_pdf
+            "save jpeg" in t || "save png" in t -> R.drawable.ic_image
+            "save" in t -> R.drawable.ic_save
+            "open help" in t -> R.drawable.ic_help
+            "open pdf" in t -> R.drawable.ic_open_in_new
+            "open" in t -> R.drawable.ic_file_open
+            "search wi-fi" in t || "retry search" in t -> R.drawable.ic_wifi_find
+            "stop searching" in t -> R.drawable.ic_cancel
+            "connect" in t -> R.drawable.ic_link
+            "disconnect" in t -> R.drawable.ic_cancel
+            "set up" in t -> R.drawable.ic_settings
+            "add pages" in t || "add page" in t -> R.drawable.ic_add
+            "scan" in t -> R.drawable.ic_document_scanner
+            "use page" in t || "done" in t -> R.drawable.ic_check
+            "back" in t -> R.drawable.ic_arrow_back
+            "later" in t -> R.drawable.ic_history
+            "cancel" in t -> R.drawable.ic_cancel
+            "go home" in t -> R.drawable.ic_home
+            "smart scan" in t -> R.drawable.ic_document_scanner
+            "printer scan" in t -> R.drawable.ic_print
+            "import images" in t -> R.drawable.ic_photo_library
+            "import files" in t -> R.drawable.ic_insert_drive_file
+            "id cards" in t -> R.drawable.ic_badge
+            "extract text" in t -> R.drawable.ic_text_fields
+            "pdf tools" in t || "export pdf" in t -> R.drawable.ic_picture_as_pdf
+            "merge" in t -> R.drawable.ic_call_merge
+            "split" in t -> R.drawable.ic_content_cut
+            "extract selected" in t -> R.drawable.ic_description
+            "pages" in t -> R.drawable.ic_description
+            "history" in t -> R.drawable.ic_history
+            "settings" in t -> R.drawable.ic_settings
+            "help" in t -> R.drawable.ic_help
+            "diagnostic" in t -> R.drawable.ic_bug_report
+            else -> R.drawable.ic_arrow_forward
+        }
+    }
+    private fun TextView.withActionIcon(label: String, tint: Int, sizeDp: Int = 19) {
+        setCompoundDrawables(iconDrawable(actionIcon(label), tint, sizeDp), null, null, null)
+        compoundDrawablePadding = dp(8)
+    }
+    /** Card/section title with a leading Material icon. */
+    private fun titleRow(icon: Int, title: String): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(matIcon(icon, MUTED, 22))
+            addView(cardTitle(title).apply { setPadding(dp(10), 0, 0, 0) })
         }
     private fun statusDot(color: Int): View = View(this).apply {
         background = glassBg(color, 1f, 999, lens = false)
@@ -400,6 +506,15 @@ class MainActivity : Activity() {
             val sel = opt == selected
             track.addView(TextView(this).apply {
                 text = opt; textSize = 13.5f; gravity = Gravity.CENTER
+                when (opt) {
+                    "System" -> setCompoundDrawables(
+                        iconDrawable(R.drawable.ic_brightness_6, if (sel) INK else MUTED, 18), null, null, null)
+                    "Light" -> setCompoundDrawables(
+                        iconDrawable(R.drawable.ic_light_mode, if (sel) INK else MUTED, 18), null, null, null)
+                    "Dark" -> setCompoundDrawables(
+                        iconDrawable(R.drawable.ic_dark_mode, if (sel) INK else MUTED, 18), null, null, null)
+                }
+                compoundDrawablePadding = dp(6)
                 setTextColor(if (sel) INK else MUTED)
                 if (sel) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 background = if (sel) glassBg(BG, 1f, 9, BORDER)
@@ -434,6 +549,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
+            withActionIcon(text, if (primary) BG else INK)
             setOnClickListener { pressAnim(this); onClick() }
         }
     private fun bigBtn(text: String, onClick: () -> Unit): Button =
@@ -455,6 +571,7 @@ class MainActivity : Activity() {
         setPadding(dp(8), dp(10), dp(8), dp(10))
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             .apply { rightMargin = dp(8); topMargin = dp(10) }
+        withActionIcon(label, if (destructive) RED else INK, 17)
         setOnClickListener { pressAnim(this); action() }
     }
     private fun actionRow(vararg buttons: Button): LinearLayout =
@@ -487,7 +604,7 @@ class MainActivity : Activity() {
      * moves (no scroll jump) and typed values/cursor in the fields survive.
      * A mid-animation tap reverses from the current height/alpha/rotation.
      */
-    private fun toggleManual(head: View, body: LinearLayout, chevron: TextView,
+    private fun toggleManual(head: View, body: LinearLayout, chevron: View,
                              subtitle: TextView) {
         manualOpen = !manualOpen
         val open = manualOpen
@@ -575,6 +692,28 @@ class MainActivity : Activity() {
             val chip = TextView(this).apply {
                 text = opt; textSize = 13f; gravity = Gravity.CENTER
                 setTextColor(if (sel) BG else MUTED)
+                val chipIcon = when (opt) {
+                    "Original" -> R.drawable.ic_image
+                    "Enhanced" -> R.drawable.ic_auto_fix_high
+                    "Grayscale" -> R.drawable.ic_contrast
+                    "B&W", "Black & white" -> R.drawable.ic_brightness_6
+                    "Color" -> R.drawable.ic_photo
+                    "Small", "Balanced", "High" -> R.drawable.ic_compress
+                    "A4", "Letter", "Legal", "A5", "Max area" -> R.drawable.ic_description
+                    "ID card" -> R.drawable.ic_badge
+                    "Document" -> R.drawable.ic_description
+                    "Photo" -> R.drawable.ic_photo
+                    "Receipt" -> R.drawable.ic_text_snippet
+                    "Custom" -> R.drawable.ic_tune
+                    "JPEG", "PNG" -> R.drawable.ic_image
+                    "PDF" -> R.drawable.ic_picture_as_pdf
+                    "https" -> R.drawable.ic_verified
+                    "http" -> R.drawable.ic_link
+                    else -> 0 }
+                if (chipIcon != 0) {
+                    setCompoundDrawables(iconDrawable(chipIcon,
+                        if (sel) BG else MUTED, 16), null, null, null)
+                    compoundDrawablePadding = dp(6) }
                 if (sel) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 background = if (sel) glassBg(INK, 1f, 999)
                     else glassBg(BG, 1f, 999, BORDER)
@@ -600,7 +739,14 @@ class MainActivity : Activity() {
     private fun field(label: String, value: String, hint: String, numeric: Boolean = false,
                       onChange: (String) -> Unit): View {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        wrap.addView(tv(label, 12.5f, MUTED, true))
+        wrap.addView(tv(label, 12.5f, MUTED, true).apply {
+            val icon = when {
+                "IP" in label -> R.drawable.ic_router
+                "Port" in label -> R.drawable.ic_link
+                "path" in label.lowercase() -> R.drawable.ic_folder_open
+                else -> R.drawable.ic_edit }
+            setCompoundDrawables(iconDrawable(icon, MUTED, 16), null, null, null)
+            compoundDrawablePadding = dp(6) })
         val et = EditText(this).apply {
             setText(value); this.hint = hint; textSize = 15f; setTextColor(INK)
             setHintTextColor(GlassTokens.withAlpha(MUTED, 0.7f))
@@ -705,6 +851,13 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL; setPadding(0, 0, dp(12), 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        row.addView(matIcon(when {
+            "Glass" in label -> R.drawable.ic_auto_fix_high
+            "Duplex" in label -> R.drawable.ic_swap_horiz
+            "certificate" in label.lowercase() -> R.drawable.ic_verified
+            else -> R.drawable.ic_settings }, MUTED, 22).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                rightMargin = dp(12); gravity = Gravity.CENTER_VERTICAL } })
         texts.addView(tv(label, 14.5f, INK))
         if (sub.isNotEmpty()) texts.addView(tv(sub, 12.5f, MUTED)
             .apply { setPadding(0, dp(2), 0, 0) })
@@ -739,6 +892,10 @@ class MainActivity : Activity() {
         val b = banner ?: return null
         return TextView(this).apply {
             text = b; textSize = 13.5f
+            setCompoundDrawables(iconDrawable(
+                if (bannerError) R.drawable.ic_error else R.drawable.ic_info,
+                if (bannerError) RED else MUTED, 20), null, null, null)
+            compoundDrawablePadding = dp(10)
             setTextColor(if (bannerError) RED else INK)
             background = glassBg(CARD, 1f, 14, BORDER)
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -760,6 +917,10 @@ class MainActivity : Activity() {
             decor.findViewWithTag<View>("glassToast")?.let { decor.removeView(it) }
             val pill = TextView(this).apply {
                 tag = "glassToast"; text = msg; textSize = 13f
+                setCompoundDrawables(iconDrawable(
+                    if ("denied" in msg || "failed" in msg || "No " in msg)
+                        R.drawable.ic_info else R.drawable.ic_check, BG, 18), null, null, null)
+                compoundDrawablePadding = dp(8)
                 setTextColor(BG); gravity = Gravity.CENTER
                 background = glassBg(INK, 1f, 999)
                 setPadding(dp(18), dp(12), dp(18), dp(12))
@@ -903,14 +1064,15 @@ class MainActivity : Activity() {
         root.addView(navGlow)
         root.addView(nav)
         if (screen == Screen.HOME && camStage == 0 && toolScreen.isEmpty()) {
-            root.addView(TextView(this).apply {
-                text = "\u25CE"; textSize = 26f; setTextColor(BG)
-                gravity = Gravity.CENTER
+            root.addView(FrameLayout(this).apply {
                 background = glassBg(INK, 1f, 999)
                 contentDescription = "Scan with camera"
                 layoutParams = FrameLayout.LayoutParams(dp(62), dp(62),
                     Gravity.BOTTOM or Gravity.END).apply {
                     rightMargin = dp(20); bottomMargin = dp(92) + navInset }
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_photo_camera); setColorFilter(BG)
+                    layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER) })
                 setOnClickListener { pressAnim(this); openCameraMode("Scan") }
             })
         }
@@ -980,7 +1142,7 @@ class MainActivity : Activity() {
         .map { it.trim().trimStart('#', '-', '*', ' ') }.filter { it.isNotEmpty() }
         .joinToString("\n") { "\u2022 $it" }.ifBlank { "\u2022 Bug fixes and improvements" }
     private fun updateCard(): View = card().apply {
-        addView(cardTitle("Update available: v$updateTag"))
+        addView(titleRow(R.drawable.ic_system_update, "Update available: v$updateTag"))
         addView(bodyText("You have v$VERSION. What's new:")
             .apply { setPadding(0, dp(4), 0, dp(6)) })
         addView(ScrollView(this@MainActivity).apply {
@@ -1048,7 +1210,7 @@ class MainActivity : Activity() {
             background = glassBg(BG, 1f, 20, BORDER)
             setPadding(dp(20), dp(18), dp(20), dp(16))
             layoutParams = FrameLayout.LayoutParams(cardW, cardH)
-            addView(tv("Update available", 17f, INK, true))
+            addView(titleRow(R.drawable.ic_system_update, "Update available"))
             addView(tv("v$VERSION \u2192 v$updateTag", 13f, TEAL, true)
                 .apply { setPadding(0, dp(4), 0, dp(10)) })
             addView(tv("What's new:", 12.5f, MUTED)
@@ -1074,6 +1236,12 @@ class MainActivity : Activity() {
                 }
                 fun pageBtn(label: String, delta: Int) = TextView(this@MainActivity).apply {
                     text = label; textSize = 13f; setTextColor(TEAL)
+                    setCompoundDrawables(
+                        if (delta < 0) iconDrawable(R.drawable.ic_keyboard_arrow_left, TEAL, 18) else null,
+                        null,
+                        if (delta > 0) iconDrawable(R.drawable.ic_keyboard_arrow_right, TEAL, 18) else null,
+                        null)
+                    compoundDrawablePadding = dp(4)
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     gravity = Gravity.CENTER; minHeight = dp(48); minWidth = dp(64)
                     setPadding(dp(10), dp(10), dp(10), dp(10))
@@ -1367,7 +1535,7 @@ class MainActivity : Activity() {
             inner.addView(ImageView(this).apply {
                 setImageResource(icon)
                 setColorFilter(if (sel) INK else MUTED)
-                layoutParams = LinearLayout.LayoutParams(dp(21), dp(21)).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                 }
                 if (sel && !reducedMotion()) {
@@ -1589,12 +1757,13 @@ class MainActivity : Activity() {
             texts.addView(tv(title, 15f, INK, true))
             texts.addView(bodyText(sub).apply { setPadding(0, dp(2), 0, 0) })
             addView(texts)
-            addView(tv(link, 14f, TEAL, true).apply {
+            if (link.isEmpty()) addView(chevronIcon())
+            else addView(tv(link, 14f, TEAL, true).apply {
                 minHeight = dp(48); gravity = Gravity.CENTER
                 setPadding(dp(8), dp(10), 0, dp(10)) })
         }
 
-    private fun toolCell(glyph: String, label: String, darkCell: Boolean,
+    private fun toolCell(icon: Int, label: String, darkCell: Boolean,
                          onClick: () -> Unit): LinearLayout =
         LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
@@ -1603,12 +1772,14 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { pressAnim(this); onClick() }
-            addView(TextView(this@MainActivity).apply {
-                text = glyph; textSize = 20f; gravity = Gravity.CENTER
-                setTextColor(if (darkCell) BG else INK)
+            addView(FrameLayout(this@MainActivity).apply {
                 background = glassBg(if (darkCell) INK else CARD, 1f, 999,
                     if (darkCell) null else BORDER)
                 layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(icon)
+                    setColorFilter(if (darkCell) BG else INK)
+                    layoutParams = FrameLayout.LayoutParams(dp(27), dp(27), Gravity.CENTER) })
             })
             addView(tv(label, 11.5f, INK).apply {
                 gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) })
@@ -1624,6 +1795,7 @@ class MainActivity : Activity() {
             container.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(0, dp(28), 0, dp(8))
+                addView(matIcon(R.drawable.ic_description, MUTED, 40))
                 addView(tv(if (homeQuery.isBlank()) "No Recent File"
                     else "No documents match \"$homeQuery\"", 15f, MUTED))
                 addView(btn("Scan new docs", false) { openCameraMode("Scan") }
@@ -1643,12 +1815,16 @@ class MainActivity : Activity() {
                 setPadding(0, dp(12), 0, dp(12)); minimumHeight = dp(60)
                 contentDescription = "$displayName, ${h.pages} pages"
                 setOnClickListener { screen = Screen.HISTORY; render() }
-                addView(TextView(this@MainActivity).apply {
-                    text = h.format; textSize = 10f; setTextColor(MUTED)
-                    gravity = Gravity.CENTER
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                addView(FrameLayout(this@MainActivity).apply {
                     background = glassBg(BG, 1f, 9, BORDER)
-                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)) })
+                    contentDescription = h.format
+                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageResource(if (h.format == "PDF")
+                            R.drawable.ic_picture_as_pdf else R.drawable.ic_image)
+                        setColorFilter(MUTED)
+                        layoutParams = FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER) })
+                })
                 val texts = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(12), 0, 0, 0)
@@ -1662,7 +1838,7 @@ class MainActivity : Activity() {
                     (if (f.exists()) " · ${Store.humanSize(f.length())}" else " · file missing") +
                     " · ${Store.humanTime(h.time)}", 12.5f, MUTED))
                 addView(texts)
-                addView(tv("›", 20f, MUTED))
+                addView(chevronIcon())
             })
         }
     }
@@ -1671,7 +1847,9 @@ class MainActivity : Activity() {
         // Search documents (filters Recents live, no full re-render).
         val recentsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(EditText(this).apply {
-            hint = "⌕  Search documents"; setText(homeQuery)
+            hint = "Search documents"; setText(homeQuery)
+            setCompoundDrawables(iconDrawable(R.drawable.ic_search, MUTED, 20), null, null, null)
+            compoundDrawablePadding = dp(10)
             textSize = 14f; setTextColor(INK); setHintTextColor(MUTED)
             background = glassBg(CARD, 1f, 12, BORDER)
             setPadding(dp(14), dp(12), dp(14), dp(12)); minHeight = dp(52)
@@ -1687,17 +1865,17 @@ class MainActivity : Activity() {
         })
         // 8-tool grid (approved CamScanner-style Home).
         val tools = listOf(
-            Triple("▣", "Smart Scan", true) to { openCameraMode("Scan") },
-            Triple("⎙", "Printer Scan", false) to {
+            Triple(R.drawable.ic_document_scanner, "Smart Scan", true) to { openCameraMode("Scan") },
+            Triple(R.drawable.ic_print, "Printer Scan", false) to {
                 if (endpoint != null) { screen = Screen.SCANNER; render() }
                 else { screen = Screen.SETTINGS; render()
                     toast("Set up your printer/scanner once") } },
-            Triple("▤", "Import Images", false) to { launchGallery() },
-            Triple("▦", "Import Files", false) to { launchImportFiles(false) },
-            Triple("▭", "ID Cards", false) to { openCameraMode("ID Cards") },
-            Triple("T", "Extract Text", false) to { toolScreen = "extract"; render() },
-            Triple("✦", "PDF Tools", false) to { toolScreen = "pdf"; render() },
-            Triple("⊞", "All", false) to { toolScreen = "all"; render() })
+            Triple(R.drawable.ic_photo_library, "Import Images", false) to { launchGallery() },
+            Triple(R.drawable.ic_folder_open, "Import Files", false) to { launchImportFiles(false) },
+            Triple(R.drawable.ic_badge, "ID Cards", false) to { openCameraMode("ID Cards") },
+            Triple(R.drawable.ic_text_fields, "Extract Text", false) to { toolScreen = "extract"; render() },
+            Triple(R.drawable.ic_picture_as_pdf, "PDF Tools", false) to { toolScreen = "pdf"; render() },
+            Triple(R.drawable.ic_apps, "All", false) to { toolScreen = "all"; render() })
         tools.chunked(4).forEach { rowTools ->
             col.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1751,7 +1929,7 @@ class MainActivity : Activity() {
                 texts.addView(bodyText("Printer + camera pages can mix · " +
                     "edit, reorder, export as one PDF")
                     .apply { setPadding(0, dp(2), 0, 0) })
-                addView(texts); addView(tv("›", 20f, MUTED))
+                addView(texts); addView(chevronIcon())
             })
             col.addView(divider())
         }
@@ -1763,7 +1941,10 @@ class MainActivity : Activity() {
             addView(tv("Recents", 17f, INK, true).apply {
                 layoutParams = LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
-            addView(tv("View All ›", 13f, TEAL, true).apply {
+            addView(tv("View All", 13f, TEAL, true).apply {
+                setCompoundDrawables(null, null,
+                    iconDrawable(R.drawable.ic_chevron_right, TEAL, 18), null)
+                compoundDrawablePadding = dp(2)
                 minHeight = dp(48); gravity = Gravity.CENTER
                 setPadding(dp(12), dp(10), 0, dp(10))
                 setOnClickListener { screen = Screen.HISTORY; render() } })
@@ -1783,9 +1964,11 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+            addView(iconTile(actionIcon(title + " " + sub), MUTED, CARD, 44))
             texts.addView(tv(title, 15f, INK, true))
             texts.addView(bodyText(sub).apply { setPadding(0, dp(2), 0, 0) })
-            addView(texts); addView(tv("›", 20f, MUTED))
+            texts.setPadding(dp(12), 0, dp(8), 0)
+            addView(texts); addView(chevronIcon())
         }
 
     private fun allToolsScreen(col: LinearLayout) {
@@ -1829,7 +2012,7 @@ class MainActivity : Activity() {
         col.addView(lede("OCR is planned for a later phase — it is not " +
             "in this version yet, so there is nothing fake to tap here."))
         col.addView(card().apply {
-            addView(cardTitle("What is coming"))
+            addView(titleRow(R.drawable.ic_text_fields, "What is coming"))
             addView(bodyText("Copy text from a scan and searchable PDF, " +
                 "including Nepali (Devanagari). It needs an OCR engine " +
                 "decision first, so it ships separately.")
@@ -1963,6 +2146,9 @@ class MainActivity : Activity() {
                 row.addView(texts)
                 row.addView(TextView(this@MainActivity).apply {
                     text = "Change"; textSize = 13.5f; setTextColor(TEAL)
+                    setCompoundDrawables(null, null,
+                        iconDrawable(R.drawable.ic_chevron_right, TEAL, 18), null)
+                    compoundDrawablePadding = dp(2)
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     gravity = Gravity.CENTER; minHeight = dp(48)
                     setPadding(dp(12), dp(10), dp(4), dp(10))
@@ -2009,7 +2195,9 @@ class MainActivity : Activity() {
                         persistChoice(); render()
                     }
                 }
-                opt.addView(tv(title, 14.5f, INK, true))
+                opt.addView(matIcon(if (src == "ADF") R.drawable.ic_print
+                    else R.drawable.ic_document_scanner, if (sel) INK else MUTED, 24))
+                opt.addView(tv(title, 14.5f, INK, true).apply { setPadding(0, dp(8), 0, 0) })
                 opt.addView(tv(if (available) sub else "Not available", 12.5f, MUTED)
                     .apply { setPadding(0, dp(4), 0, 0) })
                 row.addView(opt)
@@ -2049,7 +2237,8 @@ class MainActivity : Activity() {
             advRow.addView(tv("Advanced", 14.5f, INK).apply {
                 layoutParams = LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
-            advRow.addView(tv(if (advancedOpen) "\u25B2" else "\u25BC", 12f, MUTED))
+            advRow.addView(matIcon(R.drawable.ic_expand_more, MUTED, 22).apply {
+                rotation = if (advancedOpen) 180f else 0f })
             addView(advRow)
             if (advancedOpen) {
                 if (cp.duplex && choice.source == "ADF")
@@ -2135,7 +2324,7 @@ class MainActivity : Activity() {
         })
         endpoint?.let { ep ->
             col.addView(card().apply {
-                addView(cardTitle("Connected printer / scanner"))
+                addView(titleRow(R.drawable.ic_print, "Connected printer / scanner"))
                 addView(tv(caps?.makeModel?.ifEmpty { ep.name } ?: ep.name, 14.5f, INK)
                     .apply { setPadding(0, dp(4), 0, 0) })
                 addView(tv("${ep.scheme}://${ep.host}:${ep.port}${ep.path}", 12f, MUTED))
@@ -2148,7 +2337,7 @@ class MainActivity : Activity() {
         }
         col.addView(eyebrow("Add a scanner"))
         col.addView(card().apply {
-            addView(cardTitle("Find printers / scanners"))
+            addView(titleRow(R.drawable.ic_wifi_find, "Find printers / scanners"))
             addView(bodyText("Searching this Wi-Fi for eSCL scanners. One entry per device " +
                 "(best connection kept).").apply { setPadding(0, dp(4), 0, 0) })
             if (discovering) addView(btn("Stop searching", false) { stopDiscovery(); render() })
@@ -2191,8 +2380,7 @@ class MainActivity : Activity() {
             val subtitle = tv(if (manualOpen)
                 "Use the printer IP from its panel or your router list."
                 else "Connect by IP address \u00B7 tap to expand", 12f, MUTED)
-            val chevron = tv("\u25BC", 14f, MUTED, true).apply {
-                setPadding(dp(10), 0, dp(2), 0)
+            val chevron = matIcon(R.drawable.ic_expand_more, MUTED, 24).apply {
                 rotation = if (manualOpen) 180f else 0f
             }
             val body = LinearLayout(this@MainActivity).apply {
@@ -2218,7 +2406,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            headTexts.addView(cardTitle("Manual connection"))
+            headTexts.addView(titleRow(R.drawable.ic_router, "Manual connection"))
             headTexts.addView(subtitle)
             head.addView(headTexts)
             head.addView(chevron)
@@ -2870,18 +3058,31 @@ class MainActivity : Activity() {
         }
         // Top bar: close | flash | HD | menu
         val flashTv = camText(when (flashMode) {
-            "On" -> "⚡ On"; "Auto" -> "⚡ Auto"; else -> "⚡ Off" }, 14f).apply {
+            "On" -> "On"; "Auto" -> "Auto"; else -> "Off" }, 14f).apply {
+            fun flashIcon() = iconDrawable(when (flashMode) {
+                "On" -> R.drawable.ic_flash_on
+                "Auto" -> R.drawable.ic_flash_auto
+                else -> R.drawable.ic_flash_off }, Color.WHITE, 20)
+            setCompoundDrawables(flashIcon(), null, null, null)
+            compoundDrawablePadding = dp(5)
             minWidth = dp(72); minHeight = dp(52)
             contentDescription = "Flash $flashMode, tap to change"
             setOnClickListener {
                 flashMode = when (flashMode) {
                     "Off" -> "Auto"; "Auto" -> "On"; else -> "Off" }
                 text = when (flashMode) {
-                    "On" -> "⚡ On"; "Auto" -> "⚡ Auto"; else -> "⚡ Off" }
+                    "On" -> "On"; "Auto" -> "Auto"; else -> "Off" }
+                setCompoundDrawables(iconDrawable(when (flashMode) {
+                    "On" -> R.drawable.ic_flash_on
+                    "Auto" -> R.drawable.ic_flash_auto
+                    else -> R.drawable.ic_flash_off }, Color.WHITE, 20), null, null, null)
                 contentDescription = "Flash $flashMode, tap to change"
                 updatePreviewRequest()
             } }
         val hdTv = camText("HD", 12f, if (hdOn) Color.BLACK else Color.WHITE, true).apply {
+            setCompoundDrawables(iconDrawable(R.drawable.ic_hd,
+                if (hdOn) Color.BLACK else Color.WHITE, 18), null, null, null)
+            compoundDrawablePadding = dp(3)
             minWidth = dp(44); minHeight = dp(36)
             background = glassBg(if (hdOn) Color.WHITE else Color.TRANSPARENT,
                 1f, 6, Color.WHITE, lens = false)
@@ -2890,6 +3091,8 @@ class MainActivity : Activity() {
                 hdOn = !hdOn
                 exportQuality = if (hdOn) "High" else "Balanced"; saveSaved()
                 setTextColor(if (hdOn) Color.BLACK else Color.WHITE)
+                setCompoundDrawables(iconDrawable(R.drawable.ic_hd,
+                    if (hdOn) Color.BLACK else Color.WHITE, 18), null, null, null)
                 background = glassBg(if (hdOn) Color.WHITE else Color.TRANSPARENT,
                     1f, 6, Color.WHITE, lens = false)
                 toast(if (hdOn) "HD quality (High)" else "Balanced quality")
@@ -2897,16 +3100,22 @@ class MainActivity : Activity() {
         root.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(6), dp(10), dp(6))
-            addView(camText("✕", 20f).apply {
-                minWidth = dp(52); minHeight = dp(52)
+            addView(FrameLayout(this@MainActivity).apply {
+                minimumWidth = dp(52); minimumHeight = dp(52)
                 contentDescription = "Close camera"
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_close); setColorFilter(Color.WHITE)
+                    layoutParams = FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER) })
                 setOnClickListener { closeCamera2(); camStage = 0; render() } })
             addView(View(this@MainActivity).apply {
                 layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f) })
             addView(flashTv); addView(hdTv)
-            addView(camText("⋮", 20f).apply {
-                minWidth = dp(52); minHeight = dp(52)
+            addView(FrameLayout(this@MainActivity).apply {
+                minimumWidth = dp(52); minimumHeight = dp(52)
                 contentDescription = "Camera settings"
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_more_vert); setColorFilter(Color.WHITE)
+                    layoutParams = FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER) })
                 setOnClickListener { cameraSettingsMenu() } })
         })
         // Live preview + prompt + batch badge
@@ -3066,7 +3275,7 @@ class MainActivity : Activity() {
         root.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(18))
-            fun ctrl(glyph: String, label: String, action: () -> Unit) =
+            fun ctrl(icon: Int, label: String, action: () -> Unit) =
                 LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
@@ -3074,10 +3283,12 @@ class MainActivity : Activity() {
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     contentDescription = label
                     setOnClickListener { action() }
-                    addView(camText(glyph, 20f))
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageResource(icon); setColorFilter(Color.WHITE)
+                        layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)) })
                     addView(camText(label, 10.5f, Color.parseColor("#C9C9CE")))
                 }
-            addView(ctrl("⊞", "All Features") {
+            addView(ctrl(R.drawable.ic_apps, "All Features") {
                 closeCamera2(); camStage = 0; toolScreen = "all"; render() })
             addView(View(this@MainActivity).apply {
                 background = glassBg(Color.WHITE, 1f, 999,
@@ -3086,9 +3297,9 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(dp(74), dp(74))
                 setOnClickListener { pressAnim(this); capturePhoto() }
             })
-            addView(ctrl("▤", "Import Images") {
+            addView(ctrl(R.drawable.ic_photo_library, "Import Images") {
                 closeCamera2(); camStage = 0; launchGallery() })
-            addView(ctrl("▦", "Import Files") {
+            addView(ctrl(R.drawable.ic_folder_open, "Import Files") {
                 closeCamera2(); camStage = 0; launchImportFiles(false) })
         })
         setContentView(root)
@@ -3655,7 +3866,7 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(
                     dp(76), ViewGroup.LayoutParams.MATCH_PARENT)
                 minimumHeight = dp(104)
-                addView(tv("+", 26f, TEAL).apply { gravity = Gravity.CENTER })
+                addView(matIcon(R.drawable.ic_add, TEAL, 28).apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { gravity = Gravity.CENTER_HORIZONTAL } })
             })
             col.addView(HorizontalScrollView(this).apply {
                 isHorizontalScrollBarEnabled = false
@@ -3663,17 +3874,17 @@ class MainActivity : Activity() {
         }
         col.addView(eyebrow("Add from"))
         col.addView(card().apply {
-            addView(sourceRow(R.drawable.ic_scanner, "Camera",
-                "Capture one or many pages", "›") {
+            addView(sourceRow(R.drawable.ic_photo_camera, "Camera",
+                "Capture one or many pages", "") {
                 camStage = 0; openCameraMode("Scan") })
             addView(divider())
-            addView(sourceRow(R.drawable.ic_scanner, "Printer scanner",
+            addView(sourceRow(R.drawable.ic_print, "Printer scanner",
                 if (endpoint != null) "${choice.source} · ${choice.dpi} DPI · " +
-                    choice.pageName else "Set up a printer first", "›") {
+                    choice.pageName else "Set up a printer first", "") {
                 camStage = 0; scanAnotherPage() })
             addView(divider())
-            addView(sourceRow(R.drawable.ic_pages, "Gallery",
-                "Import existing photos", "›") { launchGallery() })
+            addView(sourceRow(R.drawable.ic_photo_library, "Gallery",
+                "Import existing photos", "") { launchGallery() })
         })
         if (pages.isNotEmpty())
             col.addView(bigBtn("Export PDF · ${pages.size} " +
@@ -3763,9 +3974,9 @@ class MainActivity : Activity() {
         col.addView(chipRow(listOf("A4", "Letter", "ID card"), camPageSize) {
             camPageSize = it; saveSaved(); render() })
         val moreLabel = when {
-            pendingSource == "Camera" -> "+ Capture more"
+            pendingSource == "Camera" -> "Capture more"
             galleryQueue.isNotEmpty() -> "Next image"
-            else -> "+ Capture more"
+            else -> "Capture more"
         }
         col.addView(actionRow(
             smallBtn(moreLabel) {
@@ -3801,12 +4012,14 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                row.addView(iconTile(R.drawable.ic_description, MUTED, CARD, 48))
+                texts.setPadding(dp(14), 0, 0, 0)
                 texts.addView(tv("No pages yet", 15f, INK, true))
                 texts.addView(bodyText("Scan from a printer, your phone camera, " +
                     "or import photos from the gallery.")
                     .apply { setPadding(0, dp(2), 0, 0) })
                 row.addView(texts); addView(row)
-                addView(bigBtn("+  Add pages") { camStage = 1; render() })
+                addView(bigBtn("Add pages") { camStage = 1; render() })
                 addView(btn("Scan with camera", false) {
                     openCameraMode("Scan") })
                 addView(btn("Import from gallery", false) { launchGallery() })
@@ -3870,7 +4083,7 @@ class MainActivity : Activity() {
             minimumHeight = dp(104)
             contentDescription = "Add pages from camera, printer or gallery"
             setOnClickListener { pressAnim(this); camStage = 1; render() }
-            addView(tv("+", 26f, TEAL).apply { gravity = Gravity.CENTER })
+            addView(matIcon(R.drawable.ic_add, TEAL, 28).apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { gravity = Gravity.CENTER_HORIZONTAL } })
             addView(tv("Add page", 12.5f, TEAL, true).apply { gravity = Gravity.CENTER })
             addView(tv("Camera \u00b7 Printer", 10f, MUTED)
                 .apply { gravity = Gravity.CENTER })
@@ -3887,8 +4100,7 @@ class MainActivity : Activity() {
             val head = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             }
-            head.addView(cardTitle("Page ${selected + 1} of ${pages.size}")
-                .apply {
+            head.addView(titleRow(R.drawable.ic_crop, "Page ${selected + 1} of ${pages.size}").apply {
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
@@ -3961,7 +4173,7 @@ class MainActivity : Activity() {
         // Adjust: only brightness, contrast, straighten, resize, grayscale.
         // (Crop is the handles on the preview above — no duplicate sliders.)
         col.addView(card().apply {
-            addView(cardTitle("Adjust page ${selected + 1}"))
+            addView(titleRow(R.drawable.ic_tune, "Adjust page ${selected + 1}"))
             addView(slider("Brightness", page.brightness + 100, 200,
                 { "${it - 100}" }) { page.brightness = it - 100 })
             addView(slider("Contrast", page.contrast + 100, 200,
@@ -3978,7 +4190,7 @@ class MainActivity : Activity() {
         })
         // Save / export: one place, PDF first.
         col.addView(card().apply {
-            addView(cardTitle("Save / export ${pages.size} page(s)"))
+            addView(titleRow(R.drawable.ic_save, "Save / export ${pages.size} page(s)"))
             addView(bodyText("Tap + above to add camera, printer or gallery pages " +
                 "into this same document, " +
                 "then export one PDF with all pages.")
@@ -4100,6 +4312,14 @@ class MainActivity : Activity() {
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, 0) }
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         head.addView(tv(label, 13.5f, INK).apply {
+            val icon = when {
+                "Brightness" in label -> R.drawable.ic_brightness_6
+                "Contrast" in label -> R.drawable.ic_contrast
+                "Straighten" in label -> R.drawable.ic_straighten
+                "Resize" in label || "Size" in label -> R.drawable.ic_photo_size_select_large
+                else -> R.drawable.ic_tune }
+            setCompoundDrawables(iconDrawable(icon, MUTED, 17), null, null, null)
+            compoundDrawablePadding = dp(7)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
         val valTv = tv(format(value.coerceIn(0, max)), 13.5f, MUTED)
         head.addView(valTv); wrap.addView(head)
@@ -4285,6 +4505,7 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                row.addView(iconTile(R.drawable.ic_history, MUTED, CARD, 48))
                 texts.addView(tv("No exports yet", 16f, INK, true))
                 texts.addView(bodyText("PDF and image exports will appear here.")
                     .apply { setPadding(0, dp(2), 0, 0) })
@@ -4306,6 +4527,9 @@ class MainActivity : Activity() {
                     setPadding(0, dp(12), 0, dp(12)); minimumHeight = dp(64) }
                 // Thumbnail (async, downsampled) or format badge fallback.
                 val thumb = ImageView(this@MainActivity).apply {
+                    setImageResource(if (h.format == "PDF")
+                        R.drawable.ic_picture_as_pdf else R.drawable.ic_image)
+                    setColorFilter(MUTED); setPadding(dp(10), dp(14), dp(10), dp(14))
                     scaleType = ImageView.ScaleType.CENTER_CROP
                     background = glassBg(CARD, 1f, 8, BORDER)
                     contentDescription = "$displayName thumbnail"
@@ -4316,7 +4540,8 @@ class MainActivity : Activity() {
                     val bmp = Store.historyThumb(h)
                     if (bmp != null) runOnUiThread {
                         if (gen == editGen && !isFinishing && !isDestroyed) {
-                            newBitmaps.add(bmp); thumb.setImageBitmap(bmp)
+                            newBitmaps.add(bmp); thumb.setPadding(0, 0, 0, 0)
+                            thumb.clearColorFilter(); thumb.setImageBitmap(bmp)
                         } else if (!bmp.isRecycled) bmp.recycle()
                     }
                 }
@@ -4421,6 +4646,8 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+            row.addView(iconTile(R.drawable.ic_document_scanner, MUTED, CARD, 48))
+            texts.setPadding(dp(14), 0, 0, 0)
             texts.addView(cardTitle("Xscanner For Mobile"))
             texts.addView(bodyText("Version $VERSION"))
             row.addView(texts); addView(row)
@@ -4433,14 +4660,14 @@ class MainActivity : Activity() {
             addView(btn("Check for update") { checkUpdate(manual = true) })
         })
         col.addView(card().apply {
-            addView(cardTitle("Help & troubleshooting"))
+            addView(titleRow(R.drawable.ic_help, "Help & troubleshooting"))
             addView(bodyText("Scanner not found, ADF empty, jam, busy, or " +
                 "connection errors — plain steps for each.")
                 .apply { setPadding(0, dp(4), 0, 0) })
             addView(btn("Open help", false) { showHelp() })
         })
         col.addView(card().apply {
-            addView(cardTitle("Scanner support — honest limits"))
+            addView(titleRow(R.drawable.ic_info, "Scanner support — honest limits"))
             addView(bodyText("• Works with network scanners that expose eSCL / AirScan / Mopria Scan.\n" +
                 "• Support depends on model and firmware; no brand is universally guaranteed.\n" +
                 "• USB-only scanners and Windows WIA/TWAIN drivers do not work directly on Android.\n" +
@@ -4448,9 +4675,10 @@ class MainActivity : Activity() {
                 .apply { setPadding(0, dp(6), 0, 0) })
         })
         col.addView(card().apply {
-            addView(cardTitle("Open-source licences"))
+            addView(titleRow(R.drawable.ic_verified, "Open-source licences"))
             addView(bodyText("Kotlin standard library — Apache License 2.0.\n" +
                 "Android platform APIs — Apache License 2.0.\n" +
+                "Google Material Icons — Apache License 2.0.\n" +
                 "No paid SDKs, no vendor scanner SDKs, no cloud OCR.\n" +
                 "eSCL is implemented from the public protocol behavior of user-owned devices.")
                 .apply { setPadding(0, dp(6), 0, 0) })
@@ -4470,7 +4698,7 @@ class MainActivity : Activity() {
         })
         col.addView(eyebrow("Diagnostics"))
         col.addView(card().apply {
-            addView(cardTitle("Scanner diagnostic"))
+            addView(titleRow(R.drawable.ic_bug_report, "Scanner diagnostic"))
             addView(bodyText("If scanning fails, copy or share this log. It contains the scanner " +
                 "capabilities, exact scan request XML and scanner reply. It may contain your " +
                 "scanner IP and serial number — share only with someone you trust.")
