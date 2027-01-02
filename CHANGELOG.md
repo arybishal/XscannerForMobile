@@ -2,6 +2,9 @@
 
 Full notes and APK downloads for every version: https://github.com/arybishal/XscannerForMobile/releases
 
+## v0.4.0 — Camera scan (2 Jan 2027)
+CamScanner-style camera document scanning in the same app: capture via the phone camera app (no CAMERA permission), automatic edge detection with 4 draggable corners, perspective correction, Original/Enhanced/Grayscale/B&W filters, Small/Balanced/High quality + A4/Letter/ID-card page size, batch multi-page capture, gallery multi-import (Photo Picker), camera/printer/gallery pages mixed in one document, EXIF rotation fixed. Pure-Kotlin processing, no new SDK/permission; synthetic-image tests 28/28 + mock eSCL 21/21. Real-camera phone test pending.
+
 ## v0.3.0 — Core P0/P1 (1 Jan 2027)
 Reliability and security hardening (busy retry, immediate cancel, atomic autosave, same-host job validation, scoped TLS, XML hardening), SAF save/print/open-with, editable file name, compression choice with size estimate, history thumbnails/rename/delete, scanner-not-found troubleshooting, status reasons, Help screen, ID-card size, presets, rescan one page, saved-scanner IP re-matching, mock eSCL test suite (21/21).
 

@@ -5,8 +5,8 @@
 <h1 align="center">Xscanner For Mobile</h1>
 
 <p align="center">
-  <strong>Free Android Wi-Fi scanner app — scan from your network printer to PDF.</strong><br>
-  eSCL · AirScan · Mopria network scanner with flatbed + ADF multi-page PDF, editor, print and share. No account, no upload, no ads.
+  <strong>Free Android scanner app — scan from your network printer or phone camera to PDF.</strong><br>
+  eSCL · AirScan · Mopria network scanner + camera document scanner: flatbed + ADF, edge detection, filters, multi-page PDF, editor, print and share. No account, no upload, no ads.
 </p>
 
 <p align="center">
@@ -38,6 +38,7 @@ It is built for real paperwork: contracts from the ADF feeder, ID cards on the f
 
 - [Screenshots](#screenshots)
 - [Features](#features)
+- [Camera scan](#camera-scan-new-in-v040)
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
@@ -58,7 +59,7 @@ It is built for real paperwork: contracts from the ADF feeder, ID cards on the f
 
 ## Screenshots
 
-App previews rendered from the current clean UI design (white/black, light theme shown; dark theme included in the app).
+App previews rendered from the clean UI design (white/black, light theme shown; dark theme included in the app). Previews show the printer-scan screens; the v0.4.0 camera-scan screens (Add pages, Adjust corners, Filter & quality) follow the same design and are described under Features.
 
 | Home — ready to scan | Scanner settings | Pages and editor |
 |---|---|---|
@@ -87,6 +88,16 @@ App previews rendered from the current clean UI design (white/black, light theme
 - **Presets**: Document, Photo, ID card, Receipt, Custom — last settings and preset are remembered.
 - **Reliable jobs**: scanner-busy (HTTP 503) retries with backoff, refused settings (HTTP 409) get a clear message, and **Cancel works immediately**, releasing the scanner.
 - **Crash-safe draft autosave** — an app crash or switch does not lose your document.
+
+### Camera scan (new in v0.4.0)
+
+- **Scan with your phone camera** — no printer needed. Home → **Scan with camera**, or Pages → **+** → Camera. Capture one page or **batch many pages** into one PDF with **+ Capture more**.
+- **Automatic edge detection** finds the document and pre-fills **4 draggable corners**; drag any corner if it missed, and **perspective correction** straightens tilted paper into a flat page. Detection failure is never a dead end — manual corners always work.
+- **Filters**: Original, **Enhanced** (default), Grayscale and **B&W** (adaptive threshold, clean text under shadows), with live preview.
+- **Quality settings**: Small / Balanced / High control the saved page resolution and PDF size; **page size** A4 / Letter / ID card. Last filter, quality and size are remembered.
+- **Import from gallery**: pick up to 20 photos at once (system Photo Picker, no storage permission); each goes through the same corners + filter flow.
+- **Mix sources**: camera, gallery and printer pages live in the **same document** — reorder, edit and export one PDF.
+- **No camera permission**: your phone's camera app takes the photo; Xscanner processes it entirely on-device. No SDK, no upload, works offline.
 
 ### Edit pages
 
@@ -176,6 +187,7 @@ History lists every export with thumbnail, date, page count and size — rename,
 ## Compatibility and honest limits
 
 - ✅ **Proven:** HP Color LaserJet MFP M283fdw (flatbed + ADF, multi-page PDF) on a real phone.
+- 🟡 **Camera scan (v0.4.0):** edge detection, perspective warp and filters are unit-tested on synthetic document images; real-camera phone testing is in progress. Busy backgrounds can fool edge detection more often than ML-based scanners — drag the corners to fix it.
 - 🟡 **Expected, untested:** other eSCL/AirScan models from HP, Canon, Brother, Epson, Fujitsu and others. Firmware differences exist — if your model fails, send the diagnostic log via an issue.
 - ❌ **Not in this version:** OCR / searchable PDF, WSD/WS-Scan, USB OTG, WIA/TWAIN (those are Windows driver models), TIFF, cloud backup. A scanner-sent multi-page PDF currently renders its first page only.
 - 📦 **Distribution:** GitHub APK with in-app updates. Not on Google Play yet.
@@ -250,8 +262,10 @@ app/src/main/kotlin/com/bishalaryal/xscanner/
   Pages.kt          document/page model, draft autosave, export
   EditViews.kt      crop/adjust editor views
   GlassStyle.kt     clean flat UI tokens and subtle glass
-  ShareProvider.kt  FileProvider-style sharing
-tests/              mock eSCL transport test suite
+  CameraScan.kt     camera/gallery ingest, EXIF, corner view
+  DocProcess.kt     edge detection, perspective warp, filters (pure Kotlin)
+  ShareProvider.kt  FileProvider-style sharing + camera capture target
+tests/              mock eSCL + synthetic camera-processing test suites
 docs/               screenshots and troubleshooting
 build.py            manual build pipeline
 ```
@@ -262,7 +276,7 @@ Planned, in rough order — no dates promised:
 
 - Google Play release (targetSdk 36, AAB, privacy/Data safety, closed testing)
 - On-device OCR with searchable PDF (including Nepali/Hindi via Devanagari models)
-- Auto-crop, deskew, filters and blank-page removal
+- In-app camera capture screen (torch, grid, batch shutter), shadow cleanup, blank-page removal
 - Manual duplex and ID-card front/back on one page
 - Library folders and search
 - More hardware testing across Canon, Brother and Epson models
