@@ -8,7 +8,7 @@ multi-page flow, 503 retry/backoff, 409 message, same-host job
 Location validation, DOCTYPE rejection, immediate cancel + DELETE,
 50-page downsample memory sanity (JVM proxy).
 
-`tests/DocProcessTest.kt` — synthetic-image tests for camera scan: tilted-document corner detection accuracy, flat-image fallback, perspective warp, Enhanced/Grayscale/B&W (incl. shadow gradient) filters, EXIF orientation mapping, quality/page-size output dims.
+`tests/DocProcessTest.kt` — synthetic-image tests: tilted-document corner detection, flat-image fallback, perspective warp, all 11 filters (incl. shadow gradient, speckle cleanup), EXIF mapping, quality/page-size dims, signature/watermark composite flattening, long-image stitch layout, book split, folder/tag/sort/search logic, auto-capture quad stability, and .docx zip parts + XML well-formedness (89 checks).
 
 Not covered (needs hardware/phone): real scanner firmware quirks
 (only HP Color LaserJet MFP M283fdw proven), Android UI/Bitmap paths,

@@ -91,7 +91,7 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 
 ### Home tools grid (new in v0.5.0)
 
-- **Search documents** filters your Recents live by name.
+- **Search documents** filters your Recents live by name, tag or folder.
 - **8 tools**: Smart Scan, Printer Scan, Import Images, **Import Files**
   (PDF pages rendered into the document, capped at 50 per file),
   **ID Cards** (front + back composed on one A4 page), Extract Text
@@ -103,9 +103,11 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 
 ### Camera scan (v0.4.0, in-app camera in v0.5.0)
 
-- **Scan with your phone camera** — no printer needed. Home → **Smart Scan** (or the big camera button), or Pages → **+** → Camera. A full-screen **in-app camera** (Camera2) with flash Off/Auto/On, **HD quality** toggle, tap-to-focus, **Single / Batch** modes, a mode strip (Scan, ID Cards functional; Extract Text, Sign and Smart Erase are honestly marked coming soon), big shutter button and Import Images/Files shortcuts.
+- **Scan with your phone camera** — no printer needed. Home → **Smart Scan** (or the big camera button), or Pages → **+** → Camera. A full-screen **in-app camera** (Camera2) with flash Off/Auto/On, **HD quality** toggle, tap-to-focus, **Single / Batch** modes, a mode strip (**Scan, Book, ID Cards, Sign and Smart Erase** functional; Extract Text honestly marked coming soon), big shutter button, **Auto-capture** toggle (steady page edges trigger a cancellable countdown) and Import Images/Files shortcuts.
 - **Automatic edge detection** finds the document and pre-fills **4 draggable corners**; drag any corner if it missed, and **perspective correction** straightens tilted paper into a flat page. Detection failure is never a dead end — manual corners always work.
-- **Filters**: Original, **Enhanced** (default), Grayscale and **B&W** (adaptive threshold, clean text under shadows), with live preview.
+- **11 filters** with live preview (camera filter screen and Pages editor): Original, **Enhanced** (default), **Magic / Magic Pro** (shadow flattening + contrast, Pro adds sharpening), **No Shadow**, **Lighten**, Grayscale, **B&W / B&W Pro** (adaptive threshold, Pro cleans speckles), Sepia and Invert. Last filter is remembered.
+- **Book mode**: line the book spine up with the centre guide; one spread capture is split into left and right pages, each edge-detected and filtered.
+- **Sign / Smart Erase modes**: capture or import a page, then place your signature (drawn once, saved on-device for reuse, drag + resize) or cover parts of the page with a white brush.
 - **Quality settings**: Small / Balanced / High control the saved page resolution and PDF size; **page size** A4 / Letter / ID card. Last filter, quality and size are remembered.
 - **Import from gallery**: pick up to 20 photos at once (system Photo Picker, no storage permission); each goes through the same corners + filter flow.
 - **Mix sources**: camera, gallery and printer pages live in the **same document** — reorder, edit and export one PDF.
@@ -115,6 +117,7 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 
 - Thumbnail strip: **add more pages** into the same document, **reorder, duplicate, delete, rotate**, and **rescan one page** in place.
 - One-preview editor: **crop with drag handles, pinch zoom, brightness, contrast, straighten, resize, greyscale**, rotate and reset. The page image is never tinted by the UI theme.
+- **Annotate**: **Sign** (signature pad, clear, saved for reuse, drag/resize on the page), **Draw** (pen colour/width), **Smart Erase** (cover brush), **Add text** (typed, drag, size/colour) and **Watermark** (diagonal text, opacity, this page or all pages). Marks preview first, flatten into the page on **Apply**, with Undo/Cancel before that.
 
 ### Export, share, print
 
@@ -122,11 +125,14 @@ App previews rendered from the clean UI design (white/black, light theme shown; 
 - **Compression choice** — Small / Balanced / High — with an **estimated file size** before you export.
 - **Editable file name** with a date-based default.
 - **Share** to any app, **open with** a viewer, **save to a chosen folder** (Storage Access Framework), and **print** through the Android print framework.
+- **Long image**: all pages stitched into one tall JPEG/PNG to share or save.
+- **Pages as images (PDF-to-images)**: save pages straight to the gallery (`Pictures/Xscanner`, MediaStore, no storage permission) or share them as images.
+- **Word .docx**: our own OOXML writer puts each page as a picture in a Word file — honestly **image-based, with no OCR text** — to share or save via the file picker.
 
 ### App
 
 - Clean professional UI in **light, dark and system** themes, subtle Liquid Glass on the navigation bar and dialogs (can be switched off).
-- **History** with thumbnail, date, page count and size; rename, delete and share per document.
+- **History** with thumbnail, date, page count and size; rename, delete and share per document. **Organise**: folders (create/rename/delete, file documents, Unfiled), **tags** per document, filter by folder/tag, **sort** by date/name/size/pages, and search across name, tags and folder. Old history migrates safely (Unfiled, no tags).
 - **In-app updater**: background check on open (never blocks, works offline), fixed-size update card with the feature list, in-app download with checksum/package/version verification, then install.
 - **Diagnostic log** you can copy or share when reporting a scanner problem.
 - TalkBack labels, 48 dp touch targets, English UI, no ads, no account, no analytics.
@@ -199,7 +205,7 @@ History lists every export with thumbnail, date, page count and size — rename,
 ## Compatibility and honest limits
 
 - ✅ **Proven:** HP Color LaserJet MFP M283fdw (flatbed + ADF, multi-page PDF) on a real phone.
-- 🟡 **Camera scan (v0.5.0):** in-app Camera2 preview/capture is static-verified only; edge detection, perspective warp and filters are unit-tested on synthetic document images; real-camera phone testing is in progress. Busy backgrounds can fool edge detection more often than ML-based scanners — drag the corners to fix it.
+- 🟡 **Camera scan (v0.6.0):** auto-capture, Book split and Sign/Smart Erase capture flows are new and static/synthetic-verified only; in-app Camera2 preview/capture is static-verified only; edge detection, perspective warp and filters are unit-tested on synthetic document images; real-camera phone testing is in progress. Busy backgrounds can fool edge detection more often than ML-based scanners — drag the corners to fix it.
 - 🟡 **Expected, untested:** other eSCL/AirScan models from HP, Canon, Brother, Epson, Fujitsu and others. Firmware differences exist — if your model fails, send the diagnostic log via an issue.
 - ❌ **Not in this version:** OCR / searchable PDF, WSD/WS-Scan, USB OTG, WIA/TWAIN (those are Windows driver models), TIFF, cloud backup. A scanner-sent multi-page PDF currently renders its first page only.
 - 📦 **Distribution:** GitHub APK with in-app updates. Not on Google Play yet.
@@ -260,10 +266,10 @@ Native Kotlin (Android Views), no Gradle — a small manual pipeline (`aapt2` + 
 git clone https://github.com/arybishal/XscannerForMobile.git
 cd XscannerForMobile
 python3 build.py        # builds the APK into the project root
-bash tests/run_tests.sh # mock eSCL transport tests (21 checks)
+bash tests/run_tests.sh # mock eSCL (21) + synthetic processing tests (89)
 ```
 
-The mock test suite covers capabilities/status parsing, jam/cover/empty states, ADF multi-page jobs, busy-retry, refused-settings messages, same-host job validation, XML hardening and immediate cancel — without needing a real scanner.
+The mock test suite covers capabilities/status parsing, jam/cover/empty states, ADF multi-page jobs, busy-retry, refused-settings messages, same-host job validation, XML hardening and immediate cancel — without needing a real scanner. The synthetic suite covers corner detection, warp, all 11 filters, signature/watermark flattening, long-image stitch layout, book split, folder/tag/sort/search logic, auto-capture stability and .docx zip/XML validity.
 
 ## Project structure
 
@@ -275,12 +281,16 @@ app/src/main/kotlin/com/bishalaryal/xscanner/
   EditViews.kt      crop/adjust editor views
   GlassStyle.kt     clean flat UI tokens and subtle glass
   CameraScan.kt     camera/gallery ingest, EXIF, corner view
-  DocProcess.kt     edge detection, perspective warp, filters (pure Kotlin)
+  DocProcess.kt     edge detection, warp, 11 filters, library logic (pure Kotlin)
+  Annotate.kt       sign/draw/erase/text/watermark views + flattening
+  Docx.kt           own OOXML (.docx) writer, image-based pages
   ShareProvider.kt  FileProvider-style sharing + camera capture target
 tests/              mock eSCL + synthetic camera-processing test suites
 docs/               screenshots and troubleshooting
 build.py            manual build pipeline
 ```
+
+Feature ideas for v0.6.0 (filters, annotation, folders/tags, long image, Word export, book/auto-capture) were inspired by what users expect from modern scanner apps in general; every implementation here is original Xscanner code under the MIT licence.
 
 ## Roadmap
 
@@ -288,9 +298,7 @@ Planned, in rough order — no dates promised:
 
 - Google Play release (targetSdk 36, AAB, privacy/Data safety, closed testing)
 - On-device OCR with searchable PDF (including Nepali/Hindi via Devanagari models)
-- In-app camera capture screen (torch, grid, batch shutter), shadow cleanup, blank-page removal
-- Manual duplex and ID-card front/back on one page
-- Library folders and search
+- Blank-page removal, manual duplex
 - More hardware testing across Canon, Brother and Epson models
 
 ## Changelog

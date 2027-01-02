@@ -5723,12 +5723,14 @@ class MainActivity : Activity() {
             "The IP may have changed after a router restart. Search " +
             "Wi-Fi again — saved scanners are re-matched by name.\n\n" +
             "CAMERA SCAN\n" +
-            "Home > Scan with camera, or Pages > + > Camera. Hold the " +
+            "Home > Smart Scan, or Pages > + > Camera. Hold the " +
             "phone flat over the page in good light, fill the frame, " +
-            "then drag the blue corners if the edges were missed. " +
-            "Enhanced filter cleans most pages; B&W is smallest for " +
-            "text. No camera permission is needed \u2014 your camera app " +
-            "takes the photo and Xscanner processes it on the phone.\n\n" +
+            "then drag the corners if the edges were missed. " +
+            "11 filters clean pages (Magic/No Shadow for shadows, " +
+            "B&W smallest for text). Auto-capture fires when the " +
+            "page is steady; Book mode splits an open book into two " +
+            "pages; Sign and Smart Erase annotate after capture. " +
+            "Extract Text (OCR) is still coming in a later phase.\n\n" +
             "STILL STUCK?\n" +
             "Settings > Scanner diagnostic: copy or share the log. " +
             "It may contain your scanner IP and serial number."
