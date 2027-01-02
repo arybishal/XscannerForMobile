@@ -36,6 +36,18 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.animation.DecelerateInterpolator
 import android.widget.*
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.*
+import android.media.ImageReader
+import android.os.HandlerThread
+import android.util.Size
+import android.view.Surface
+import android.view.TextureView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -45,9 +57,10 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.4.0"; const val REQ_IMPORT = 41
+    companion object { const val VERSION = "0.5.0"; const val REQ_IMPORT = 41
         const val REQ_SAF_PDF = 42; const val REQ_SAF_IMAGES = 43
-        const val REQ_CAMERA = 44; const val REQ_GALLERY = 45 }
+        const val REQ_CAMERA = 44; const val REQ_GALLERY = 45
+        const val REQ_FILES = 46; const val REQ_CAM_PERM = 47 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -146,6 +159,28 @@ class MainActivity : Activity() {
     private var pendingDetected = false
     private var galleryQueue = mutableListOf<Uri>()
     private var camBatchAdded = 0           // pages added in this camera run
+    // v0.5.0 Home tools grid + in-app camera.
+    private var homeQuery = ""
+    private var toolScreen = ""   // "" | all | pdf | extract
+    private var camMode = "Scan"  // Scan | ID Cards
+    private var batchMode = false
+    private var flashMode = "Off" // Off | Auto | On
+    private var hdOn = true
+    private var idFrontPage: PageItem? = null
+    private var mergeImport = false
+    private var camThread: HandlerThread? = null
+    private var camHandler: Handler? = null
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+    private var previewSize: Size? = null
+    private var sensorOrientation = 90
+    private var capturing = false
+    private var camBadgeRef: TextView? = null
+    private var camPromptRef: TextView? = null
+    private var camThumbRef: ImageView? = null
+    private var camDoneRef: TextView? = null
+    private val camModeRefs = mutableMapOf<String, TextView>()
     private var exportPageName = "A4"
     private var exportW300 = 2480; private var exportH300 = 3508
     private var presetName = "Custom"
@@ -195,8 +230,10 @@ class MainActivity : Activity() {
         // unless manual — opening never errors or blocks on it.
         if (!updateChecked) { updateChecked = true; checkUpdate(manual = false) }
     }
+    override fun onPause() { closeCamera2(); super.onPause() }
     override fun onResume() {
         super.onResume()
+        if (camStage == 4) render()
         // Re-check in background if the app was away a while (not on every resume).
         if (updateChecked && System.currentTimeMillis() - lastUpdateCheckAt > 30 * 60 * 1000L)
             checkUpdate(manual = false)
@@ -205,6 +242,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         manualAnimGen++; manualAnimator?.cancel(); manualAnimator = null
         savedHandler.removeCallbacks(savedCheckRunnable); stopDiscovery()
+        closeCamera2()
         editGen++; shownBitmaps.forEach { if (!it.isRecycled) it.recycle() }
         shownBitmaps.clear(); super.onDestroy()
     }
@@ -249,6 +287,8 @@ class MainActivity : Activity() {
         // Home/root screen exits. Dialogs and the full-screen editor
         // consume their own Back before this is reached.
         when {
+            camStage == 4 -> { closeCamera2(); camStage = 0; render() }
+            toolScreen.isNotEmpty() -> { toolScreen = ""; render() }
             camStage == 3 -> { camStage = 2; render() }
             camStage == 2 -> { discardPending(); camStage = 1; screen = Screen.EDIT; render() }
             camStage == 1 -> { camStage = 0; screen = Screen.EDIT; render() }
@@ -746,6 +786,7 @@ class MainActivity : Activity() {
 
     // ---------- shell ----------
     private fun render() {
+        if (camStage == 4) { renderCameraScreen(); return }
         // A rebuild replaces the view tree; any in-flight Manual connection
         // animation belongs to the old tree and must not touch the new one.
         // manualOpen already holds the target state, so the new tree is right.
@@ -812,6 +853,9 @@ class MainActivity : Activity() {
         }
         try {
             when {
+                toolScreen == "all" -> allToolsScreen(col)
+                toolScreen == "pdf" -> pdfToolsScreen(col)
+                toolScreen == "extract" -> extractScreen(col)
                 camStage == 1 -> addPagesScreen(col)
                 camStage == 2 -> cornersScreen(col)
                 camStage == 3 -> filterScreen(col)
@@ -858,6 +902,18 @@ class MainActivity : Activity() {
         applyGlowBlur(navGlow)
         root.addView(navGlow)
         root.addView(nav)
+        if (screen == Screen.HOME && camStage == 0 && toolScreen.isEmpty()) {
+            root.addView(TextView(this).apply {
+                text = "\u25CE"; textSize = 26f; setTextColor(BG)
+                gravity = Gravity.CENTER
+                background = glassBg(INK, 1f, 999)
+                contentDescription = "Scan with camera"
+                layoutParams = FrameLayout.LayoutParams(dp(62), dp(62),
+                    Gravity.BOTTOM or Gravity.END).apply {
+                    rightMargin = dp(20); bottomMargin = dp(92) + navInset }
+                setOnClickListener { pressAnim(this); openCameraMode("Scan") }
+            })
+        }
         root.setOnApplyWindowInsetsListener { _, insets ->
             val top: Int; val bottom: Int
             if (Build.VERSION.SDK_INT >= 30) {
@@ -1538,152 +1594,330 @@ class MainActivity : Activity() {
                 setPadding(dp(8), dp(10), 0, dp(10)) })
         }
 
+    private fun toolCell(glyph: String, label: String, darkCell: Boolean,
+                         onClick: () -> Unit): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(2), dp(8), dp(2), dp(8)); minimumHeight = dp(92)
+            contentDescription = label
+            layoutParams = LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { pressAnim(this); onClick() }
+            addView(TextView(this@MainActivity).apply {
+                text = glyph; textSize = 20f; gravity = Gravity.CENTER
+                setTextColor(if (darkCell) BG else INK)
+                background = glassBg(if (darkCell) INK else CARD, 1f, 999,
+                    if (darkCell) null else BORDER)
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+            })
+            addView(tv(label, 11.5f, INK).apply {
+                gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) })
+        }
+
+    private fun recentRows(container: LinearLayout) {
+        container.removeAllViews()
+        val hist = Store.loadHistory(this).filter {
+            DocProcess.matchesQuery(
+                it.name.ifBlank { File(it.file).nameWithoutExtension } +
+                    " " + it.scanner + " " + it.format, homeQuery) }
+        if (hist.isEmpty()) {
+            container.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, dp(28), 0, dp(8))
+                addView(tv(if (homeQuery.isBlank()) "No Recent File"
+                    else "No documents match \"$homeQuery\"", 15f, MUTED))
+                addView(btn("Scan new docs", false) { openCameraMode("Scan") }
+                    .apply { layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) } })
+            })
+            return
+        }
+        hist.take(6).forEachIndexed { i, h ->
+            if (i > 0) container.addView(divider())
+            val f = File(h.file)
+            val displayName = h.name.ifBlank { f.nameWithoutExtension }
+            container.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(12), 0, dp(12)); minimumHeight = dp(60)
+                contentDescription = "$displayName, ${h.pages} pages"
+                setOnClickListener { screen = Screen.HISTORY; render() }
+                addView(TextView(this@MainActivity).apply {
+                    text = h.format; textSize = 10f; setTextColor(MUTED)
+                    gravity = Gravity.CENTER
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    background = glassBg(BG, 1f, 9, BORDER)
+                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)) })
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), 0, 0, 0)
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+                texts.addView(tv(displayName, 14.5f, INK, true).apply {
+                    setSingleLine(true)
+                    ellipsize = android.text.TextUtils.TruncateAt.END })
+                texts.addView(tv("${h.pages} page${if (h.pages == 1) "" else "s"} · " +
+                    "${h.scanner}" +
+                    (if (f.exists()) " · ${Store.humanSize(f.length())}" else " · file missing") +
+                    " · ${Store.humanTime(h.time)}", 12.5f, MUTED))
+                addView(texts)
+                addView(tv("›", 20f, MUTED))
+            })
+        }
+    }
+
     private fun home(col: LinearLayout) {
-        col.addView(screenTitle("Ready to scan"))
-        col.addView(lede(endpoint?.let {
-            "${caps?.makeModel?.ifEmpty { it.name } ?: it.name} is connected. " +
-                "Or scan paper with your phone camera."
-        } ?: "Scan with your printer, or with your phone camera."))
-        col.addView(card().apply {
-            val ep = endpoint
-            if (ep == null) {
+        // Search documents (filters Recents live, no full re-render).
+        val recentsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(EditText(this).apply {
+            hint = "⌕  Search documents"; setText(homeQuery)
+            textSize = 14f; setTextColor(INK); setHintTextColor(MUTED)
+            background = glassBg(CARD, 1f, 12, BORDER)
+            setPadding(dp(14), dp(12), dp(14), dp(12)); minHeight = dp(52)
+            inputType = InputType.TYPE_CLASS_TEXT
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            addTextChangedListener(object : TextWatcher {
+                override fun afterTextChanged(s: Editable?) {
+                    homeQuery = s?.toString() ?: ""; recentRows(recentsBox) }
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            })
+        })
+        // 8-tool grid (approved CamScanner-style Home).
+        val tools = listOf(
+            Triple("▣", "Smart Scan", true) to { openCameraMode("Scan") },
+            Triple("⎙", "Printer Scan", false) to {
+                if (endpoint != null) { screen = Screen.SCANNER; render() }
+                else { screen = Screen.SETTINGS; render()
+                    toast("Set up your printer/scanner once") } },
+            Triple("▤", "Import Images", false) to { launchGallery() },
+            Triple("▦", "Import Files", false) to { launchImportFiles(false) },
+            Triple("▭", "ID Cards", false) to { openCameraMode("ID Cards") },
+            Triple("T", "Extract Text", false) to { toolScreen = "extract"; render() },
+            Triple("✦", "PDF Tools", false) to { toolScreen = "pdf"; render() },
+            Triple("⊞", "All", false) to { toolScreen = "all"; render() })
+        tools.chunked(4).forEach { rowTools ->
+            col.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
+                rowTools.forEach { (t, action) ->
+                    addView(toolCell(t.first, t.second, t.third, action)) }
+            })
+        }
+        if (endpoint != null) {
+            col.addView(card().apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(16) }
                 val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL }
                 val texts = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-                texts.addView(tv("No scanner connected", 15f, INK, true))
-                texts.addView(bodyText("Set up your printer/scanner once, " +
-                    "then scan here with one tap.").apply { setPadding(0, dp(4), 0, 0) })
-                row.addView(texts); addView(row)
-                addView(bigBtn("Set up scanner") { screen = Screen.SETTINGS; render() })
-            } else {
-                val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                val texts = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-                texts.addView(tv(caps?.makeModel?.ifEmpty { ep.name } ?: ep.name,
-                    15f, INK, true).apply {
+                texts.addView(tv(caps?.makeModel?.ifEmpty { endpoint!!.name }
+                    ?: endpoint!!.name, 15f, INK, true).apply {
                     setSingleLine(true)
                     ellipsize = android.text.TextUtils.TruncateAt.END })
                 val statusRow = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(4), 0, 0) }
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(4), 0, 0) }
                 statusRow.addView(statusDot(
                     if (status?.problem() == null) GREEN else AMBER))
                 statusRow.addView(tv(status?.human() ?: "Connected", 13f, MUTED))
-                texts.addView(statusRow)
-                row.addView(texts); addView(row)
-                // Meta row (approved mockup): label/value columns over a
-                // top hairline — not chips.
-                addView(divider().apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(1) / 2)
-                    ).apply { topMargin = dp(16); bottomMargin = dp(16) } })
-                val meta = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL }
-                listOf(choice.source to "Source", "${choice.dpi} DPI" to "Quality",
-                    colorLabel(choice.colorMode) to "Mode",
-                    choice.pageName to "Size").forEach { (v, l) ->
-                    val cell = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.VERTICAL
-                        layoutParams = LinearLayout.LayoutParams(0,
-                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-                    cell.addView(tv(v, 13.5f, INK, true).apply {
-                        setSingleLine(true)
-                        ellipsize = android.text.TextUtils.TruncateAt.END })
-                    cell.addView(tv(l, 12f, MUTED))
-                    meta.addView(cell)
-                }
-                addView(meta)
-            }
-        })
-        if (endpoint != null) {
-            col.addView(bigBtn("Scan with printer") { startScan() })
-            if (lastScanFailed) col.addView(btn("Retry scan", false) { startScan() })
-            col.addView(btn("Scan settings", false) { screen = Screen.SCANNER; render() })
+                texts.addView(statusRow); row.addView(texts); addView(row)
+                addView(bigBtn("Scan with printer") { startScan() })
+            })
         }
-        col.addView(eyebrow("No printer nearby?"))
-        col.addView(card().apply {
-            addView(sourceRow(R.drawable.ic_scanner, "Scan with camera",
-                "Document, ID card, receipt \u2014 multi-page PDF", "Start") {
-                camBatchAdded = 0; launchCamera() })
-            addView(divider().apply { layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(1) / 2))
-                .apply { topMargin = dp(6); bottomMargin = dp(6) } })
-            addView(sourceRow(R.drawable.ic_pages, "Import from gallery",
-                "Pick photos, make one PDF", "Pick") { launchGallery() })
-        })
         if (pages.isNotEmpty()) {
             col.addView(eyebrow("Current document"))
             col.addView(divider())
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            col.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(16), 0, dp(16)); minimumHeight = dp(56)
-                setOnClickListener { screen = Screen.EDIT; render() } }
-            val texts = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-            texts.addView(tv("${pages.size} page${if (pages.size == 1) "" else "s"} ready",
-                15f, INK, true))
-            texts.addView(bodyText("Printer + camera pages can mix \u00B7 " +
-                "edit, reorder, export as one PDF")
-                .apply { setPadding(0, dp(2), 0, 0) })
-            row.addView(texts)
-            row.addView(tv("\u203A", 20f, MUTED))
-            col.addView(row)
-            col.addView(divider())
-        }
-        col.addView(eyebrow("Recent"))
-        val hist = Store.loadHistory(this).take(3)
-        col.addView(divider())
-        col.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            if (hist.isEmpty()) {
-                val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                setOnClickListener { screen = Screen.EDIT; render() }
                 val texts = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-                texts.addView(cardTitle("No documents yet"))
-                texts.addView(bodyText("Your scans will appear here.")
+                texts.addView(tv("${pages.size} page${if (pages.size == 1) "" else "s"} ready",
+                    15f, INK, true))
+                texts.addView(bodyText("Printer + camera pages can mix · " +
+                    "edit, reorder, export as one PDF")
                     .apply { setPadding(0, dp(2), 0, 0) })
-                row.addView(texts); addView(row)
-            } else {
-                hist.forEachIndexed { i, h ->
-                    if (i > 0) addView(divider())
-                    val row = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(0, dp(8), 0, dp(8)); minimumHeight = dp(52) }
-                    row.addView(TextView(this@MainActivity).apply {
-                        text = h.format; textSize = 10f; setTextColor(MUTED)
-                        gravity = Gravity.CENTER
-                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                        background = glassBg(BG, 1f, 7, BORDER)
-                        layoutParams = LinearLayout.LayoutParams(dp(44), dp(30)) })
-                    val texts = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0)
-                        layoutParams = LinearLayout.LayoutParams(0,
-                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-                    texts.addView(tv("${h.pages} page${if (h.pages == 1) "" else "s"}",
-                        14f, INK, true))
-                    texts.addView(tv(Store.humanTime(h.time), 12.5f, MUTED))
-                    row.addView(texts)
-                    row.addView(tv("Share", 13.5f, TEAL).apply {
-                        minHeight = dp(48); gravity = Gravity.CENTER
-                        setPadding(dp(12), dp(10), 0, dp(10))
-                        setOnClickListener { screen = Screen.HISTORY; render() } })
-                    addView(row)
-                }
-                addView(btn("View history", false) { screen = Screen.HISTORY; render() })
-            }
+                addView(texts); addView(tv("›", 20f, MUTED))
+            })
+            col.addView(divider())
+        }
+        col.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(26) }
+            addView(tv("Recents", 17f, INK, true).apply {
+                layoutParams = LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            addView(tv("View All ›", 13f, TEAL, true).apply {
+                minHeight = dp(48); gravity = Gravity.CENTER
+                setPadding(dp(12), dp(10), 0, dp(10))
+                setOnClickListener { screen = Screen.HISTORY; render() } })
         })
+        col.addView(divider())
+        recentRows(recentsBox)
+        col.addView(recentsBox)
+    }
+
+    private fun toolListRow(title: String, sub: String, onClick: () -> Unit): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, dp(14)); minimumHeight = dp(56)
+            contentDescription = "$title. $sub"
+            setOnClickListener { pressAnim(this); onClick() }
+            val texts = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+            texts.addView(tv(title, 15f, INK, true))
+            texts.addView(bodyText(sub).apply { setPadding(0, dp(2), 0, 0) })
+            addView(texts); addView(tv("›", 20f, MUTED))
+        }
+
+    private fun allToolsScreen(col: LinearLayout) {
+        col.addView(screenTitle("All tools"))
+        col.addView(lede("Everything Xscanner can do, in one list."))
+        col.addView(divider())
+        val rows: List<Pair<Pair<String, String>, () -> Unit>> = listOf(
+            Pair("Smart Scan", "Camera document scan, multi-page PDF") to
+                { toolScreen = ""; openCameraMode("Scan") },
+            Pair("Printer Scan", "Wi-Fi eSCL / AirScan scanner") to
+                { toolScreen = ""; screen = Screen.SCANNER; render() },
+            Pair("Import Images", "Photos from the gallery") to
+                { toolScreen = ""; launchGallery() },
+            Pair("Import Files", "PDF and image files") to
+                { toolScreen = ""; launchImportFiles(false) },
+            Pair("ID Cards", "Front and back on one A4 page") to
+                { toolScreen = ""; openCameraMode("ID Cards") },
+            Pair("Extract Text", "OCR — coming in a later phase") to
+                { toolScreen = "extract"; render() },
+            Pair("PDF Tools", "Compress, split, extract, merge") to
+                { toolScreen = "pdf"; render() },
+            Pair("Pages", "Edit, reorder and export the document") to
+                { toolScreen = ""; screen = Screen.EDIT; render() },
+            Pair("History", "Exports saved on this phone") to
+                { toolScreen = ""; screen = Screen.HISTORY; render() },
+            Pair("Settings", "Theme, scanners, updates") to
+                { toolScreen = ""; screen = Screen.SETTINGS; render() },
+            Pair("Help & troubleshooting", "Plain steps for common problems") to
+                { showHelp() },
+            Pair("Scanner diagnostic", "Log for scan failures (in Settings)") to
+                { toolScreen = ""; screen = Screen.SETTINGS; render() })
+        rows.forEachIndexed { i, (t, action) ->
+            if (i > 0) col.addView(divider())
+            col.addView(toolListRow(t.first, t.second, action))
+        }
+        col.addView(btn("Back", false) { toolScreen = ""; render() })
+    }
+
+    private fun extractScreen(col: LinearLayout) {
+        col.addView(screenTitle("Extract Text"))
+        col.addView(lede("OCR is planned for a later phase — it is not " +
+            "in this version yet, so there is nothing fake to tap here."))
+        col.addView(card().apply {
+            addView(cardTitle("What is coming"))
+            addView(bodyText("Copy text from a scan and searchable PDF, " +
+                "including Nepali (Devanagari). It needs an OCR engine " +
+                "decision first, so it ships separately.")
+                .apply { setPadding(0, dp(6), 0, 0) })
+            addView(btn("Scan a document instead") {
+                toolScreen = ""; openCameraMode("Scan") })
+        })
+        col.addView(btn("Back", false) { toolScreen = ""; render() })
+    }
+
+    private fun pdfToolsScreen(col: LinearLayout) {
+        col.addView(screenTitle("PDF Tools"))
+        col.addView(lede("Work with the current document " +
+            "(${pages.size} page${if (pages.size == 1) "" else "s"}), " +
+            "or bring PDFs in from files."))
+        col.addView(eyebrow("Compress / export quality"))
+        col.addView(chipRow(listOf("Small", "Balanced", "High"), exportQuality) {
+            exportQuality = it; saveSaved(); render() })
+        if (pages.isNotEmpty())
+            col.addView(bodyText("Estimated PDF size: " +
+                Store.humanSize(Store.estimateBytes(pages, exportQuality)) +
+                " at $exportQuality quality."))
+        col.addView(card().apply {
+            addView(toolListRow("Export PDF",
+                "Save the document as one PDF") {
+                if (pages.isEmpty()) toast("No pages yet — scan or import first")
+                else { toolScreen = ""; exportPdf(share = false) } })
+            addView(divider())
+            addView(toolListRow("Share PDF", "Send the document PDF") {
+                if (pages.isEmpty()) toast("No pages yet — scan or import first")
+                else { toolScreen = ""; exportPdf(share = true) } })
+            addView(divider())
+            addView(toolListRow("Extract selected page",
+                "Save page ${selected + 1} as its own PDF") {
+                if (pages.isEmpty()) toast("No pages yet")
+                else extractPagePdf() })
+            addView(divider())
+            addView(toolListRow("Split into single pages",
+                "One PDF per page, saved to Downloads") {
+                if (pages.isEmpty()) toast("No pages yet")
+                else splitPdf() })
+            addView(divider())
+            addView(toolListRow("Merge PDFs / files",
+                "Import PDF pages into this document, then export as one") {
+                toolScreen = ""; launchImportFiles(true) })
+        })
+        col.addView(btn("Back", false) { toolScreen = ""; render() })
+    }
+
+    private fun extractPagePdf() {
+        if (busy || pages.isEmpty()) return
+        busy = true; busyText = "Building PDF…"; render()
+        val page = pages[selected.coerceIn(0, pages.lastIndex)]
+        io.execute {
+            try {
+                val file = Store.exportPdf(this, listOf(page),
+                    exportBase() + "_page${selected + 1}.pdf",
+                    exportQuality, exportW300, exportH300)
+                val where = Store.saveToDownloads(this, file, "application/pdf")
+                runOnUiThread { busy = false
+                    showBanner("Page saved to $where (${Store.humanSize(file.length())})") }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false
+                    showBanner("Extract failed: ${e.message}", true) }
+            }
+        }
+    }
+
+    private fun splitPdf() {
+        if (busy || pages.isEmpty()) return
+        busy = true; busyText = "Splitting PDF…"; render()
+        val snapshot = pages.toList()
+        io.execute {
+            try {
+                var saved = 0
+                snapshot.forEachIndexed { i, p ->
+                    val file = Store.exportPdf(this, listOf(p),
+                        exportBase() + "_page${i + 1}.pdf",
+                        exportQuality, exportW300, exportH300)
+                    Store.saveToDownloads(this, file, "application/pdf"); saved++
+                }
+                runOnUiThread { busy = false
+                    showBanner("$saved single-page PDF(s) saved to Downloads/Xscanner") }
+            } catch (e: Throwable) {
+                runOnUiThread { busy = false
+                    showBanner("Split failed: ${e.message}", true) }
+            }
+        }
     }
 
     // ---------- Scanner ----------
@@ -2522,7 +2756,8 @@ class MainActivity : Activity() {
         if (requestCode == REQ_CAMERA) {
             val file = pendingFile
             if (resultCode == RESULT_OK && file != null && file.length() > 0) {
-                beginPending(file, "Camera")
+                if (camMode == "ID Cards") handleIdCapture(file)
+                else beginPending(file, "Camera")
             } else if (resultCode == RESULT_OK) {
                 discardPending()
                 showBanner("The camera did not save a photo. Try again, " +
@@ -2551,6 +2786,17 @@ class MainActivity : Activity() {
             }
             return
         }
+        if (requestCode == REQ_FILES) {
+            if (resultCode == RESULT_OK) {
+                val uris = mutableListOf<Uri>()
+                data?.clipData?.let { cd ->
+                    for (i in 0 until cd.itemCount) cd.getItemAt(i).uri?.let { uris.add(it) } }
+                if (uris.isEmpty()) data?.data?.let { uris.add(it) }
+                if (uris.isEmpty()) showBanner("No file was picked.", true)
+                else handleImportedFiles(uris)
+            }
+            return
+        }
         if (requestCode == REQ_IMPORT && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
             io.execute {
@@ -2570,7 +2816,685 @@ class MainActivity : Activity() {
     // edge detection, corners, perspective and filters are our own
     // pure-Kotlin processing (DocProcess). Pages land in the same
     // session as printer scans, so editor/export/history are shared.
-    private fun launchCamera() {
+    // ---------- In-app camera (v0.5.0, Camera2) ----------
+    private fun openCameraMode(mode: String) {
+        if (busy) return
+        camMode = mode; camBatchAdded = 0
+        if (mode == "ID Cards") { idFrontPage = null; batchMode = false }
+        hdOn = exportQuality == "High"
+        if (checkSelfPermission(Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED) {
+            camStage = 4; render()
+        } else {
+            GlassAlertBuilder()
+                .setTitle("Camera permission")
+                .setMessage("Xscanner uses the camera only to scan documents " +
+                    "inside the app. Photos stay on this phone unless you " +
+                    "share them. You can also keep using your phone's " +
+                    "camera app instead — no permission needed for that.")
+                .setPositiveButton("Use in-app camera") { _, _ ->
+                    requestPermissions(arrayOf(Manifest.permission.CAMERA),
+                        REQ_CAM_PERM) }
+                .setNegativeButton("Use camera app") { _, _ -> launchCameraIntent() }
+                .setNeutralButton("Cancel") { _, _ -> render() }.show()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int,
+            permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_CAM_PERM) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            camStage = 4; render()
+        } else {
+            toast("Camera permission denied — using your camera app instead")
+            launchCameraIntent()
+        }
+    }
+
+    private fun camText(text: String, size: Float = 14f,
+                        color: Int = Color.WHITE, bold: Boolean = false) =
+        TextView(this).apply {
+            this.text = text; textSize = size; setTextColor(color)
+            gravity = Gravity.CENTER
+            if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+
+    private fun renderCameraScreen() {
+        saveSaved()
+        try { window.statusBarColor = Color.BLACK
+            window.navigationBarColor = Color.BLACK } catch (_: Throwable) {}
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK)
+            setPadding(0, statusInset, 0, navInset)
+        }
+        // Top bar: close | flash | HD | menu
+        val flashTv = camText(when (flashMode) {
+            "On" -> "⚡ On"; "Auto" -> "⚡ Auto"; else -> "⚡ Off" }, 14f).apply {
+            minWidth = dp(72); minHeight = dp(52)
+            contentDescription = "Flash $flashMode, tap to change"
+            setOnClickListener {
+                flashMode = when (flashMode) {
+                    "Off" -> "Auto"; "Auto" -> "On"; else -> "Off" }
+                text = when (flashMode) {
+                    "On" -> "⚡ On"; "Auto" -> "⚡ Auto"; else -> "⚡ Off" }
+                contentDescription = "Flash $flashMode, tap to change"
+                updatePreviewRequest()
+            } }
+        val hdTv = camText("HD", 12f, if (hdOn) Color.BLACK else Color.WHITE, true).apply {
+            minWidth = dp(44); minHeight = dp(36)
+            background = glassBg(if (hdOn) Color.WHITE else Color.TRANSPARENT,
+                1f, 6, Color.WHITE, lens = false)
+            contentDescription = if (hdOn) "HD quality on" else "HD quality off"
+            setOnClickListener {
+                hdOn = !hdOn
+                exportQuality = if (hdOn) "High" else "Balanced"; saveSaved()
+                setTextColor(if (hdOn) Color.BLACK else Color.WHITE)
+                background = glassBg(if (hdOn) Color.WHITE else Color.TRANSPARENT,
+                    1f, 6, Color.WHITE, lens = false)
+                toast(if (hdOn) "HD quality (High)" else "Balanced quality")
+            } }
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            addView(camText("✕", 20f).apply {
+                minWidth = dp(52); minHeight = dp(52)
+                contentDescription = "Close camera"
+                setOnClickListener { closeCamera2(); camStage = 0; render() } })
+            addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f) })
+            addView(flashTv); addView(hdTv)
+            addView(camText("⋮", 20f).apply {
+                minWidth = dp(52); minHeight = dp(52)
+                contentDescription = "Camera settings"
+                setOnClickListener { cameraSettingsMenu() } })
+        })
+        // Live preview + prompt + batch badge
+        val previewBox = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            setBackgroundColor(Color.parseColor("#1A1A1C"))
+        }
+        val texture = TextureView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT)
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    openCamera2(this@apply, w, h) }
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    configureTransform(this@apply, w, h) }
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    closeCamera2(); return true }
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+            setOnTouchListener { v, e ->
+                if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                    tapFocus(v.width, v.height, e.x, e.y); v.performClick() }
+                true }
+        }
+        previewBox.addView(texture)
+        camPromptRef = camText(when {
+            camMode == "ID Cards" && idFrontPage == null ->
+                "ID Cards — capture the FRONT"
+            camMode == "ID Cards" -> "Flip the card — capture the BACK"
+            batchMode -> "Batch — keep capturing, then Done"
+            else -> "Fit the page in frame, then tap the shutter" }, 13f).apply {
+            background = glassBg(Color.argb(150, 0, 0, 0), 1f, 999, lens = false)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(14) }
+        }
+        previewBox.addView(camPromptRef)
+        camBadgeRef = camText("${pages.size} page${if (pages.size == 1) "" else "s"}",
+            12f, Color.BLACK, true).apply {
+            background = glassBg(Color.WHITE, 1f, 999, lens = false)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            visibility = if (batchMode || camBatchAdded > 0) View.VISIBLE else View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(14); rightMargin = dp(14) }
+        }
+        previewBox.addView(camBadgeRef)
+        camThumbRef = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = glassBg(Color.WHITE, 1f, 8, Color.WHITE, lens = false)
+            contentDescription = "Last captured page, tap for Pages"
+            visibility = if (pages.isNotEmpty()) View.VISIBLE else View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(46), dp(60),
+                Gravity.BOTTOM or Gravity.START).apply {
+                leftMargin = dp(14); bottomMargin = dp(14) }
+            setOnClickListener {
+                closeCamera2(); camStage = 0; screen = Screen.EDIT; render() }
+            if (pages.isNotEmpty()) {
+                val last = pages.last()
+                io.execute {
+                    val bmp = Store.renderPage(last, 200, applyScale = false)
+                    if (bmp != null) runOnUiThread {
+                        if (camStage == 4) setImageBitmap(bmp)
+                        else if (!bmp.isRecycled) bmp.recycle() }
+                }
+            }
+        }
+        previewBox.addView(camThumbRef)
+        camDoneRef = camText("Done", 14f, Color.BLACK, true).apply {
+                background = glassBg(Color.WHITE, 1f, 999, lens = false)
+                setPadding(dp(18), dp(11), dp(18), dp(11)); minHeight = dp(48)
+                contentDescription = "Done capturing, go to Pages"
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.END).apply {
+                    rightMargin = dp(14); bottomMargin = dp(14) }
+                setOnClickListener {
+                    closeCamera2(); camStage = 0; screen = Screen.EDIT
+                    showBanner("${pages.size} page(s) ready. Export PDF when done.") }
+                visibility = if (batchMode || camBatchAdded > 0)
+                    View.VISIBLE else View.GONE
+            }
+        previewBox.addView(camDoneRef)
+        root.addView(previewBox)
+        // Single / Batch toggle
+        val singleTv = camText("Single", 13.5f,
+            if (!batchMode) Color.BLACK else Color.WHITE, !batchMode)
+        val batchTv = camText("Batch", 13.5f,
+            if (batchMode) Color.BLACK else Color.WHITE, batchMode)
+        fun styleToggle() {
+            singleTv.setTextColor(if (!batchMode) Color.BLACK else Color.WHITE)
+            batchTv.setTextColor(if (batchMode) Color.BLACK else Color.WHITE)
+            singleTv.background = glassBg(
+                if (!batchMode) Color.WHITE else Color.TRANSPARENT, 1f, 999, lens = false)
+            batchTv.background = glassBg(
+                if (batchMode) Color.WHITE else Color.TRANSPARENT, 1f, 999, lens = false)
+        }
+        listOf(singleTv, batchTv).forEach {
+            it.minWidth = dp(84); it.minimumHeight = dp(44)
+            it.setPadding(dp(18), dp(10), dp(18), dp(10)) }
+        styleToggle()
+        singleTv.setOnClickListener {
+            if (batchMode) { batchMode = false; styleToggle(); refreshCameraChrome() } }
+        batchTv.setOnClickListener {
+            if (!batchMode) { batchMode = true; styleToggle(); refreshCameraChrome() } }
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(12); bottomMargin = dp(4) }
+            background = glassBg(Color.parseColor("#2C2C2E"), 1f, 999, lens = false)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            addView(singleTv); addView(batchTv)
+        })
+        // Mode strip
+        val modes = listOf("Extract Text", "Sign", "Scan", "ID Cards", "Smart Erase")
+        root.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+                setPadding(dp(30), dp(8), dp(30), dp(2))
+                camModeRefs.clear()
+                modes.forEach { mode ->
+                    val sel = mode == camMode
+                    val modeTv = camText(mode, 13f,
+                        if (sel) Color.WHITE else Color.parseColor("#9A9AA0"), sel)
+                        .apply {
+                            minHeight = dp(48)
+                            setPadding(dp(14), dp(12), dp(14), dp(12))
+                            contentDescription = mode +
+                                if (sel) ", selected" else ""
+                            setOnClickListener {
+                                when (mode) {
+                                    "Scan", "ID Cards" -> {
+                                        if (camMode != mode) {
+                                            camMode = mode
+                                            if (mode == "ID Cards") {
+                                                idFrontPage = null; batchMode = false }
+                                            refreshCameraChrome() } }
+                                    else -> toast("$mode is coming in a later phase")
+                                } }
+                        }
+                    camModeRefs[mode] = modeTv; addView(modeTv)
+                }
+            })
+        })
+        // Bottom controls: All Features | shutter | Import Images | Import Files
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(18))
+            fun ctrl(glyph: String, label: String, action: () -> Unit) =
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    contentDescription = label
+                    setOnClickListener { action() }
+                    addView(camText(glyph, 20f))
+                    addView(camText(label, 10.5f, Color.parseColor("#C9C9CE")))
+                }
+            addView(ctrl("⊞", "All Features") {
+                closeCamera2(); camStage = 0; toolScreen = "all"; render() })
+            addView(View(this@MainActivity).apply {
+                background = glassBg(Color.WHITE, 1f, 999,
+                    Color.parseColor("#55555A"), lens = false)
+                contentDescription = "Capture page"
+                layoutParams = LinearLayout.LayoutParams(dp(74), dp(74))
+                setOnClickListener { pressAnim(this); capturePhoto() }
+            })
+            addView(ctrl("▤", "Import Images") {
+                closeCamera2(); camStage = 0; launchGallery() })
+            addView(ctrl("▦", "Import Files") {
+                closeCamera2(); camStage = 0; launchImportFiles(false) })
+        })
+        setContentView(root)
+        activeScroll = null; renderedScreen = screen
+    }
+
+    /** Update camera chrome in place — never re-render (that would
+     *  tear down the live preview surface). */
+    private fun refreshCameraChrome() {
+        camPromptRef?.text = when {
+            camMode == "ID Cards" && idFrontPage == null ->
+                "ID Cards — capture the FRONT"
+            camMode == "ID Cards" -> "Flip the card — capture the BACK"
+            batchMode -> "Batch — keep capturing, then Done"
+            else -> "Fit the page in frame, then tap the shutter" }
+        camBadgeRef?.apply {
+            text = "${pages.size} page${if (pages.size == 1) "" else "s"}"
+            visibility = if (batchMode || camBatchAdded > 0)
+                View.VISIBLE else View.GONE }
+        camDoneRef?.visibility = if (batchMode || camBatchAdded > 0)
+            View.VISIBLE else View.GONE
+        camModeRefs.forEach { (mode, tv) ->
+            val sel = mode == camMode
+            tv.setTextColor(if (sel) Color.WHITE else Color.parseColor("#9A9AA0"))
+            tv.typeface = if (sel) Typeface.create("sans-serif-medium",
+                Typeface.NORMAL) else Typeface.create("sans-serif", Typeface.NORMAL)
+            tv.contentDescription = mode + if (sel) ", selected" else "" }
+        if (pages.isNotEmpty()) {
+            camThumbRef?.visibility = View.VISIBLE
+            val last = pages.last()
+            io.execute {
+                val bmp = Store.renderPage(last, 200, applyScale = false)
+                if (bmp != null) runOnUiThread {
+                    if (camStage == 4) camThumbRef?.setImageBitmap(bmp)
+                    else if (!bmp.isRecycled) bmp.recycle() }
+            }
+        }
+    }
+
+    private fun cameraSettingsMenu() {
+        val items = arrayOf(
+            "Quality: $exportQuality (tap HD to switch)",
+            "Page size: $camPageSize",
+            "Filter: $camFilter",
+            "Use camera app instead")
+        GlassAlertBuilder().setTitle("Camera settings")
+            .setItems(items) { _, which ->
+                when (which) {
+                    1 -> {
+                        val sizes = arrayOf("A4", "Letter", "ID card")
+                        GlassAlertBuilder().setTitle("Page size")
+                            .setItems(sizes) { _, i ->
+                                camPageSize = sizes[i]; saveSaved()
+                                toast("Page size $camPageSize") }.show() }
+                    2 -> {
+                        val filters = DocProcess.FILTERS.toTypedArray()
+                        GlassAlertBuilder().setTitle("Filter")
+                            .setItems(filters) { _, i ->
+                                camFilter = filters[i]; saveSaved()
+                                toast("Filter $camFilter") }.show() }
+                    3 -> { closeCamera2(); camStage = 0; launchCameraIntent() }
+                }
+            }.show()
+    }
+
+    private fun startCamThread() {
+        if (camThread != null) return
+        camThread = HandlerThread("xscanner-camera").apply { start() }
+        camHandler = Handler(camThread!!.looper)
+    }
+
+    private fun closeCamera2() {
+        try { captureSession?.close() } catch (_: Throwable) {}
+        try { cameraDevice?.close() } catch (_: Throwable) {}
+        try { imageReader?.close() } catch (_: Throwable) {}
+        captureSession = null; cameraDevice = null; imageReader = null
+        try { previewSurfaceRef?.release() } catch (_: Throwable) {}
+        previewSurfaceRef = null
+        capturing = false
+        camThread?.quitSafely(); camThread = null; camHandler = null
+    }
+
+    private fun chooseSize(sizes: Array<Size>, maxW: Int, maxArea: Long): Size =
+        sizes.filter { it.width <= maxW && it.width.toLong() * it.height <= maxArea }
+            .maxByOrNull { it.width.toLong() * it.height }
+            ?: sizes.minByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
+
+    private fun openCamera2(texture: TextureView, viewW: Int, viewH: Int) {
+        if (cameraDevice != null) { configureTransform(texture, viewW, viewH); return }
+        startCamThread()
+        try {
+            val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = manager.cameraIdList.firstOrNull { id ->
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+            } ?: manager.cameraIdList.firstOrNull() ?: run {
+                toast("No camera found — using your camera app instead")
+                camStage = 0; launchCameraIntent(); return }
+            val chars = manager.getCameraCharacteristics(cameraId)
+            sensorOrientation = chars.get(
+                CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?: run { toast("Camera unavailable"); camStage = 0; render(); return }
+            previewSize = chooseSize(
+                map.getOutputSizes(SurfaceTexture::class.java), 1920, 2_100_000L)
+            val jpegSize = chooseSize(
+                map.getOutputSizes(ImageFormat.JPEG), 4032, 12_500_000L)
+            imageReader = ImageReader.newInstance(
+                jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
+            imageReader!!.setOnImageAvailableListener({ reader ->
+                val image = try { reader.acquireLatestImage() } catch (_: Throwable) { null }
+                if (image != null) {
+                    try {
+                        val buffer = image.planes[0].buffer
+                        val bytes = ByteArray(buffer.remaining()); buffer.get(bytes)
+                        val file = File(CameraScan.captureDir(this),
+                            "capture_${System.currentTimeMillis()}.jpg")
+                        file.writeBytes(bytes)
+                        runOnUiThread { handleCaptured(file) }
+                    } catch (e: Throwable) {
+                        runOnUiThread { capturing = false
+                            toast("Capture failed: ${e.message}") }
+                    } finally { image.close() }
+                }
+            }, camHandler)
+            if (checkSelfPermission(Manifest.permission.CAMERA) !=
+                PackageManager.PERMISSION_GRANTED) return
+            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    cameraDevice = device
+                    createPreviewSession(texture, viewW, viewH)
+                }
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close(); if (cameraDevice == device) cameraDevice = null }
+                override fun onError(device: CameraDevice, error: Int) {
+                    device.close(); if (cameraDevice == device) cameraDevice = null
+                    runOnUiThread {
+                        if (camStage == 4) {
+                            toast("Camera error — using your camera app instead")
+                            closeCamera2(); camStage = 0; launchCameraIntent() } }
+                }
+            }, camHandler)
+        } catch (e: Throwable) {
+            toast("Camera unavailable: ${e.message}")
+            camStage = 0; render()
+        }
+    }
+
+    private fun createPreviewSession(texture: TextureView, viewW: Int, viewH: Int) {
+        val device = cameraDevice ?: return
+        val st = texture.surfaceTexture ?: return
+        val size = previewSize ?: Size(1920, 1080)
+        st.setDefaultBufferSize(size.width, size.height)
+        val previewSurface = Surface(st); previewSurfaceRef = previewSurface
+        configureTransform(texture, viewW, viewH)
+        try {
+            device.createCaptureSession(
+                listOf(previewSurface, imageReader!!.surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        captureSession = session; updatePreviewRequest() }
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        runOnUiThread { toast("Camera preview failed") } }
+                }, camHandler)
+        } catch (e: Throwable) {
+            runOnUiThread { toast("Camera preview failed: ${e.message}") }
+        }
+    }
+
+    private fun applyFlash(builder: CaptureRequest.Builder) {
+        builder.set(CaptureRequest.CONTROL_AE_MODE, when (flashMode) {
+            "On" -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+            "Auto" -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+            else -> CaptureRequest.CONTROL_AE_MODE_ON })
+        builder.set(CaptureRequest.FLASH_MODE,
+            if (flashMode == "Off") CaptureRequest.FLASH_MODE_OFF
+            else CaptureRequest.FLASH_MODE_SINGLE)
+    }
+
+    private fun updatePreviewRequest() {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            // Preview surface is the session's first output via a dummy
+            // target add: rebuild from imageReader-independent surface.
+            previewSurfaceRef?.let { builder.addTarget(it) }
+            builder.set(CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            applyFlash(builder)
+            session.setRepeatingRequest(builder.build(), null, camHandler)
+        } catch (_: Throwable) { /* preview keeps last request */ }
+    }
+    private var previewSurfaceRef: Surface? = null
+
+    private fun configureTransform(texture: TextureView, viewW: Int, viewH: Int) {
+        val size = previewSize ?: return
+        if (viewW == 0 || viewH == 0) return
+        val rotation = windowManager.defaultDisplay.rotation
+        val matrix = Matrix()
+        val viewRect = android.graphics.RectF(0f, 0f, viewW.toFloat(), viewH.toFloat())
+        val centerX = viewRect.centerX(); val centerY = viewRect.centerY()
+        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+            val bufferRect = android.graphics.RectF(0f, 0f,
+                size.height.toFloat(), size.width.toFloat())
+            bufferRect.offset(centerX - bufferRect.centerX(),
+                centerY - bufferRect.centerY())
+            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+            val scale = maxOf(viewH.toFloat() / size.height,
+                viewW.toFloat() / size.width)
+            matrix.postScale(scale, scale, centerX, centerY)
+            matrix.postRotate((90 * (rotation - 2)).toFloat(), centerX, centerY)
+        } else {
+            // Center-crop portrait preview to fill the box.
+            val scale = maxOf(viewW.toFloat() / size.height,
+                viewH.toFloat() / size.width)
+            matrix.postScale(scale * size.height / viewW,
+                scale * size.width / viewH, centerX, centerY)
+        }
+        texture.setTransform(matrix)
+    }
+
+    private fun tapFocus(viewW: Int, viewH: Int, x: Float, y: Float) {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        try {
+            val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = manager.cameraIdList.firstOrNull { id ->
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK } ?: return
+            val active = manager.getCameraCharacteristics(cameraId)
+                .get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+            val cx = (x / viewW.coerceAtLeast(1) * active.width()).toInt()
+            val cy = (y / viewH.coerceAtLeast(1) * active.height()).toInt()
+            val half = active.width() / 20
+            val rect = Rect((cx - half).coerceAtLeast(0),
+                (cy - half).coerceAtLeast(0),
+                (cx + half).coerceAtMost(active.width()),
+                (cy + half).coerceAtMost(active.height()))
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            previewSurfaceRef?.let { builder.addTarget(it) }
+            builder.set(CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS,
+                arrayOf(android.hardware.camera2.params.MeteringRectangle(rect, android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX)))
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS,
+                arrayOf(android.hardware.camera2.params.MeteringRectangle(rect, android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX)))
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER,
+                CaptureRequest.CONTROL_AF_TRIGGER_START)
+            applyFlash(builder)
+            session.capture(builder.build(), null, camHandler)
+            updatePreviewRequest()
+        } catch (_: Throwable) { /* focus is best-effort */ }
+    }
+
+    private fun capturePhoto() {
+        if (capturing) return
+        val device = cameraDevice; val session = captureSession
+        val reader = imageReader
+        if (device == null || session == null || reader == null) {
+            toast("Camera is starting…"); return }
+        capturing = true
+        try {
+            val builder = device.createCaptureRequest(
+                CameraDevice.TEMPLATE_STILL_CAPTURE)
+            builder.addTarget(reader.surface)
+            builder.set(CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            applyFlash(builder)
+            val rotation = windowManager.defaultDisplay.rotation
+            val degrees = when (rotation) {
+                Surface.ROTATION_0 -> 0; Surface.ROTATION_90 -> 90
+                Surface.ROTATION_180 -> 180; else -> 270 }
+            builder.set(CaptureRequest.JPEG_ORIENTATION,
+                (sensorOrientation - degrees + 360) % 360)
+            builder.set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+            session.capture(builder.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureFailed(s: CameraCaptureSession,
+                            r: CaptureRequest, f: CaptureFailure) {
+                        runOnUiThread { capturing = false
+                            toast("Capture failed — try again") } }
+                }, camHandler)
+        } catch (e: Throwable) {
+            capturing = false; toast("Capture failed: ${e.message}")
+        }
+    }
+
+    /** One captured file from Camera2 or the camera-app intent. */
+    private fun handleCaptured(file: File) {
+        capturing = false
+        if (camMode == "ID Cards") { handleIdCapture(file); return }
+        if (batchMode) {
+            toast("Processing page…")
+            io.execute {
+                val page = CameraScan.processAutoToPage(this, file,
+                    camFilter, exportQuality, camPageSize, "Camera")
+                runOnUiThread {
+                    file.delete()
+                    if (page == null) { toast("Page could not be processed"); return@runOnUiThread }
+                    pages.add(page); selected = pages.lastIndex; camBatchAdded++
+                    Store.saveSession(this, pages)
+                    if (camStage == 4) refreshCameraChrome()
+                    toast("Page ${pages.size} added — keep capturing or Done")
+                }
+            }
+            return
+        }
+        closeCamera2(); camStage = 0
+        beginPending(file, "Camera")
+    }
+
+    private fun handleIdCapture(file: File) {
+        toast(if (idFrontPage == null) "Processing front…" else "Processing back…")
+        io.execute {
+            val side = CameraScan.processAutoToPage(this, file,
+                camFilter, exportQuality, "ID card", "Camera")
+            runOnUiThread {
+                file.delete()
+                if (side == null) { toast("ID side could not be processed"); return@runOnUiThread }
+                val front = idFrontPage
+                if (front == null) {
+                    idFrontPage = side
+                    if (camStage == 4) refreshCameraChrome()
+                    else launchCameraIntent()  // intent fallback: back side
+                    toast("Front saved — flip the card and capture the BACK")
+                } else {
+                    io.execute {
+                        val composed = CameraScan.composeIdCard(
+                            this, front, side, exportQuality)
+                        runOnUiThread {
+                            File(front.file).delete(); File(side.file).delete()
+                            idFrontPage = null
+                            if (composed == null) {
+                                toast("ID card could not be composed")
+                                if (camStage == 4) refreshCameraChrome()
+                                return@runOnUiThread }
+                            pages.add(composed); selected = pages.lastIndex
+                            camBatchAdded++
+                            val (w300, h300) = DocProcess.pageSize300("A4")
+                            exportPageName = "A4"; exportW300 = w300; exportH300 = h300
+                            Store.saveSession(this, pages)
+                            closeCamera2(); camStage = 0; screen = Screen.EDIT
+                            showBanner("ID card added — front and back on one A4 page.")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchImportFiles(merge: Boolean) {
+        if (busy) return
+        mergeImport = merge
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "*/*"
+                putExtra(Intent.EXTRA_MIME_TYPES,
+                    arrayOf("application/pdf", "image/*"))
+                addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }, REQ_FILES)
+        } catch (e: Exception) {
+            showBanner("No file picker available: ${e.message}", true)
+        }
+    }
+
+    private fun handleImportedFiles(uris: List<Uri>) {
+        busy = true; busyText = "Importing files…"; render()
+        io.execute {
+            var added = 0; val imageUris = mutableListOf<Uri>()
+            uris.take(20).forEach { uri ->
+                val type = try { contentResolver.getType(uri) ?: "" }
+                    catch (_: Throwable) { "" }
+                if (type == "application/pdf" ||
+                    uri.toString().lowercase().endsWith(".pdf")) {
+                    val imported = Store.importPdfPages(this, uri)
+                    runOnUiThread {
+                        pages.addAll(imported); added += imported.size }
+                } else imageUris.add(uri)
+            }
+            runOnUiThread {
+                busy = false
+                if (pages.isNotEmpty()) {
+                    selected = pages.lastIndex; Store.saveSession(this, pages) }
+                when {
+                    imageUris.isNotEmpty() -> {
+                        galleryQueue = imageUris.toMutableList()
+                        if (added > 0) toast("$added PDF page(s) added")
+                        beginNextGallery() }
+                    added > 0 -> {
+                        screen = Screen.EDIT
+                        showBanner("$added PDF page(s) imported" +
+                            if (mergeImport) " — Export PDF to save as one merged PDF."
+                            else ".") }
+                    else -> showBanner(
+                        "Nothing could be imported from those files.", true)
+                }
+                mergeImport = false
+            }
+        }
+    }
+
+    private fun launchCameraIntent() {
         if (busy) return
         try {
             CameraScan.cleanupCaptures(this, pendingFile)
@@ -2686,7 +3610,7 @@ class MainActivity : Activity() {
                 Store.saveSession(this, pages); saveSaved()
                 discardPending()
                 when {
-                    captureMore && source == "Camera" -> launchCamera()
+                    captureMore && source == "Camera" -> openCameraMode(camMode)
                     galleryQueue.isNotEmpty() -> beginNextGallery()
                     else -> {
                         camStage = 0; screen = Screen.EDIT
@@ -2741,7 +3665,7 @@ class MainActivity : Activity() {
         col.addView(card().apply {
             addView(sourceRow(R.drawable.ic_scanner, "Camera",
                 "Capture one or many pages", "›") {
-                camBatchAdded = 0; launchCamera() })
+                camStage = 0; openCameraMode("Scan") })
             addView(divider())
             addView(sourceRow(R.drawable.ic_scanner, "Printer scanner",
                 if (endpoint != null) "${choice.source} · ${choice.dpi} DPI · " +
@@ -2784,7 +3708,7 @@ class MainActivity : Activity() {
             smallBtn(if (pendingSource == "Camera") "Retake" else "Skip image") {
                 val src = pendingSource; discardPending()
                 when {
-                    src == "Camera" -> launchCamera()
+                    src == "Camera" -> openCameraMode(camMode)
                     galleryQueue.isNotEmpty() -> beginNextGallery()
                     else -> { camStage = 1; render() }
                 }
@@ -2884,7 +3808,7 @@ class MainActivity : Activity() {
                 row.addView(texts); addView(row)
                 addView(bigBtn("+  Add pages") { camStage = 1; render() })
                 addView(btn("Scan with camera", false) {
-                    camBatchAdded = 0; launchCamera() })
+                    openCameraMode("Scan") })
                 addView(btn("Import from gallery", false) { launchGallery() })
             }); return
         }
