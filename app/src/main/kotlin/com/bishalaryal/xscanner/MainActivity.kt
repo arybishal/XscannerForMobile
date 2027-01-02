@@ -22,6 +22,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -44,8 +45,9 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    companion object { const val VERSION = "0.3.0"; const val REQ_IMPORT = 41
-        const val REQ_SAF_PDF = 42; const val REQ_SAF_IMAGES = 43 }
+    companion object { const val VERSION = "0.4.0"; const val REQ_IMPORT = 41
+        const val REQ_SAF_PDF = 42; const val REQ_SAF_IMAGES = 43
+        const val REQ_CAMERA = 44; const val REQ_GALLERY = 45 }
 
     // design tokens: solid flat, no gradients
     private var themeMode = "System" // System | Light | Dark, persisted
@@ -132,6 +134,20 @@ class MainActivity : Activity() {
     private var pages = mutableListOf<PageItem>()
     private var exportName = ""        // editable, date default set on Pages
     private var exportQuality = "Balanced"  // Small | Balanced | High
+    // Camera scan (v0.4.0): stage 0 none | 1 Add pages | 2 corners | 3 filter.
+    // Overlay stages keep the 5-tab nav/swipe model untouched.
+    private var camStage = 0
+    private var camFilter = "Enhanced"
+    private var camPageSize = "A4"          // A4 | Letter | ID card
+    private var pendingFile: File? = null   // capture/import temp being reviewed
+    private var pendingSource = "Camera"    // Camera | Gallery
+    private var pendingPreview: Bitmap? = null
+    private var pendingCorners: FloatArray = DocProcess.defaultCorners()
+    private var pendingDetected = false
+    private var galleryQueue = mutableListOf<Uri>()
+    private var camBatchAdded = 0           // pages added in this camera run
+    private var exportPageName = "A4"
+    private var exportW300 = 2480; private var exportH300 = 3508
     private var presetName = "Custom"
     private var selected = 0
     // Pages bitmap lifecycle: decode off the UI thread, recycle the previous
@@ -169,7 +185,7 @@ class MainActivity : Activity() {
         // Launch audit: corrupt session/prefs must never stop the app
         // opening — fall back to empty/defaults and still render Home.
         pages = try { Store.loadSession(this) } catch (_: Throwable) { mutableListOf() }
-        io.execute { Store.cleanupTemp(this) }
+        io.execute { Store.cleanupTemp(this); CameraScan.cleanupCaptures(this) }
         try { loadSaved() } catch (_: Throwable) { /* defaults stand */ }
         render()
         try { endpoint?.let { connect(it, silent = true) } } catch (_: Throwable) {}
@@ -232,7 +248,13 @@ class MainActivity : Activity() {
         // One Back press = exactly one step back (to Home); only the
         // Home/root screen exits. Dialogs and the full-screen editor
         // consume their own Back before this is reached.
-        if (screen != Screen.HOME) { screen = Screen.HOME; render() } else super.onBackPressed()
+        when {
+            camStage == 3 -> { camStage = 2; render() }
+            camStage == 2 -> { discardPending(); camStage = 1; screen = Screen.EDIT; render() }
+            camStage == 1 -> { camStage = 0; screen = Screen.EDIT; render() }
+            screen != Screen.HOME -> { screen = Screen.HOME; render() }
+            else -> super.onBackPressed()
+        }
     }
 
     /** AlertDialog with a glass window (kit DialogAlpha, separate
@@ -661,7 +683,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(30) }
         }
         val brand = TextView(this).apply {
-            text = android.text.SpannableString("Xscanner \u00B7 Network scanner").apply {
+            text = android.text.SpannableString("Xscanner \u00B7 Network + Camera scanner").apply {
                 setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, 8, 0)
                 setSpan(android.text.style.ForegroundColorSpan(MUTED), 8, length, 0)
             }
@@ -785,16 +807,19 @@ class MainActivity : Activity() {
                 Escl.cancel(); busyText = "Cancelling…"; render()
             })
         })
-        if (screen != Screen.EDIT && shownBitmaps.isNotEmpty()) {
+        if (screen != Screen.EDIT && camStage == 0 && shownBitmaps.isNotEmpty()) {
             editGen++; recycleLater(shownBitmaps.toList()); shownBitmaps.clear()
         }
         try {
-            when (screen) {
-                Screen.HOME -> home(col)
-                Screen.SCANNER -> scannerScreen(col)
-                Screen.EDIT -> editScreen(col)
-                Screen.HISTORY -> historyScreen(col)
-                Screen.SETTINGS -> settingsScreen(col)
+            when {
+                camStage == 1 -> addPagesScreen(col)
+                camStage == 2 -> cornersScreen(col)
+                camStage == 3 -> filterScreen(col)
+                screen == Screen.HOME -> home(col)
+                screen == Screen.SCANNER -> scannerScreen(col)
+                screen == Screen.EDIT -> editScreen(col)
+                screen == Screen.HISTORY -> historyScreen(col)
+                screen == Screen.SETTINGS -> settingsScreen(col)
             }
         } catch (e: Throwable) {
             // Last line of defence: a bad page/screen must not close the app.
@@ -1052,7 +1077,7 @@ class MainActivity : Activity() {
         private fun hitBlocked(v: View, x: Float, y: Float): Boolean {
             if (v.visibility != View.VISIBLE) return false
             if (x < v.left || x > v.right || y < v.top || y > v.bottom) return false
-            if (v is SeekBar || v is GlassSwitchView || v is EditText) return true
+            if (v is SeekBar || v is GlassSwitchView || v is EditText || v is CornerView) return true
             if (v is ViewGroup) for (i in 0 until v.childCount) {
                 val c = v.getChildAt(i)
                 if (hitBlocked(c, x - v.left + v.scrollX, y - v.top + v.scrollY)) return true
@@ -1063,7 +1088,7 @@ class MainActivity : Activity() {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX; downY = e.rawY; swiping = false
-                    blocked = screen == Screen.EDIT || reducedMotion() ||
+                    blocked = screen == Screen.EDIT || camStage != 0 || reducedMotion() ||
                         (getChildAt(0)?.let { hitBlocked(it, e.x, e.y + scrollY) } ?: false)
                     tracker?.recycle(); tracker = VelocityTracker.obtain()
                     tracker?.addMovement(e)
@@ -1340,6 +1365,8 @@ class MainActivity : Activity() {
         e.putBoolean("hasChoice", choiceSaved)
         e.putString("source", choice.source).putInt("dpi", choice.dpi)
             .putString("color", choice.colorMode).putString("format", choice.format)
+        e.putString("camFilter", camFilter).putString("camPageSize", camPageSize)
+            .putString("exportQuality", exportQuality)
         e.putString("preset", presetName)
             .putString("page", choice.pageName).putInt("w", choice.width300)
             .putInt("h", choice.height300).putBoolean("duplex", choice.duplex).apply()
@@ -1383,6 +1410,12 @@ class MainActivity : Activity() {
         choice.pageName = pr.getString("page", "A4") ?: "A4"
         choice.width300 = pr.getInt("w", 2480); choice.height300 = pr.getInt("h", 3508)
         choice.duplex = pr.getBoolean("duplex", false)
+        camFilter = pr.getString("camFilter", "Enhanced") ?: "Enhanced"
+        if (camFilter !in DocProcess.FILTERS) camFilter = "Enhanced"
+        camPageSize = pr.getString("camPageSize", "A4") ?: "A4"
+        exportQuality = pr.getString("exportQuality", "Balanced") ?: "Balanced"
+        exportPageName = choice.pageName
+        exportW300 = choice.width300; exportH300 = choice.height300
     }
 
     // Remember the exact source/settings the moment they are chosen or used,
@@ -1483,11 +1516,34 @@ class MainActivity : Activity() {
     }
 
     // ---------- Home ----------
+    /** Icon + title/sub + blue link row (approved camera mockup). */
+    private fun sourceRow(icon: Int, title: String, sub: String,
+                          link: String, onClick: () -> Unit): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56); setPadding(0, dp(6), 0, dp(6))
+            contentDescription = "$title. $sub"
+            setOnClickListener { pressAnim(this); onClick() }
+            addView(iconTile(icon, MUTED, CARD, 44))
+            val texts = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), 0, dp(8), 0)
+                layoutParams = LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+            texts.addView(tv(title, 15f, INK, true))
+            texts.addView(bodyText(sub).apply { setPadding(0, dp(2), 0, 0) })
+            addView(texts)
+            addView(tv(link, 14f, TEAL, true).apply {
+                minHeight = dp(48); gravity = Gravity.CENTER
+                setPadding(dp(8), dp(10), 0, dp(10)) })
+        }
+
     private fun home(col: LinearLayout) {
         col.addView(screenTitle("Ready to scan"))
         col.addView(lede(endpoint?.let {
-            "${caps?.makeModel?.ifEmpty { it.name } ?: it.name} is connected."
-        } ?: "Connect your scanner once, then scan with one tap."))
+            "${caps?.makeModel?.ifEmpty { it.name } ?: it.name} is connected. " +
+                "Or scan paper with your phone camera."
+        } ?: "Scan with your printer, or with your phone camera."))
         col.addView(card().apply {
             val ep = endpoint
             if (ep == null) {
@@ -1546,10 +1602,21 @@ class MainActivity : Activity() {
             }
         })
         if (endpoint != null) {
-            col.addView(bigBtn("Scan") { startScan() })
+            col.addView(bigBtn("Scan with printer") { startScan() })
             if (lastScanFailed) col.addView(btn("Retry scan", false) { startScan() })
             col.addView(btn("Scan settings", false) { screen = Screen.SCANNER; render() })
         }
+        col.addView(eyebrow("No printer nearby?"))
+        col.addView(card().apply {
+            addView(sourceRow(R.drawable.ic_scanner, "Scan with camera",
+                "Document, ID card, receipt \u2014 multi-page PDF", "Start") {
+                camBatchAdded = 0; launchCamera() })
+            addView(divider().apply { layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(1) / 2))
+                .apply { topMargin = dp(6); bottomMargin = dp(6) } })
+            addView(sourceRow(R.drawable.ic_pages, "Import from gallery",
+                "Pick photos, make one PDF", "Pick") { launchGallery() })
+        })
         if (pages.isNotEmpty()) {
             col.addView(eyebrow("Current document"))
             col.addView(divider())
@@ -1563,7 +1630,8 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
             texts.addView(tv("${pages.size} page${if (pages.size == 1) "" else "s"} ready",
                 15f, INK, true))
-            texts.addView(bodyText("Edit, reorder, export as one PDF")
+            texts.addView(bodyText("Printer + camera pages can mix \u00B7 " +
+                "edit, reorder, export as one PDF")
                 .apply { setPadding(0, dp(2), 0, 0) })
             row.addView(texts)
             row.addView(tv("\u203A", 20f, MUTED))
@@ -2246,6 +2314,8 @@ class MainActivity : Activity() {
             dpi = caps?.clampDpi(choice.source, choice.dpi) ?: choice.dpi,
             duplex = choice.duplex && choice.source == "ADF" && caps?.duplex != false)
         busy = true; scanning = true
+        exportPageName = used.pageName
+        exportW300 = used.width300; exportH300 = used.height300
         busyText = "Starting scan (${used.source})\u2026"; banner = null; render()
         val before = pages.size
         var replacedOnce = false
@@ -2395,12 +2465,7 @@ class MainActivity : Activity() {
     }
 
     // ---------- Edit / export ----------
-    private fun importImage() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            type = "image/*"; addCategory(Intent.CATEGORY_OPENABLE)
-        }
-        startActivityForResult(intent, REQ_IMPORT)
-    }
+    private fun importImage() = launchGallery()
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_SAF_PDF && resultCode == RESULT_OK) {
@@ -2444,13 +2509,45 @@ class MainActivity : Activity() {
                         }
                     }
                     Store.addHistory(this, Store.HistoryEntry(System.currentTimeMillis(),
-                        endpoint?.name ?: "Imported", snapshot.size, "JPEG",
+                        docSourceLabel(snapshot), snapshot.size, "JPEG",
                         files.firstOrNull()?.absolutePath ?: "", exportBase()))
                     runOnUiThread { busy = false
                         showBanner("$saved image(s) saved to your chosen folder") }
                 } catch (e: Throwable) {
                     runOnUiThread { busy = false; showBanner("Save failed: ${e.message}", true) }
                 }
+            }
+            return
+        }
+        if (requestCode == REQ_CAMERA) {
+            val file = pendingFile
+            if (resultCode == RESULT_OK && file != null && file.length() > 0) {
+                beginPending(file, "Camera")
+            } else if (resultCode == RESULT_OK) {
+                discardPending()
+                showBanner("The camera did not save a photo. Try again, " +
+                    "or import from the gallery instead.", true)
+            } else {
+                discardPending()
+                camStage = 0; screen = Screen.EDIT
+                showBanner(if (camBatchAdded > 0)
+                    "Capture cancelled — your ${pages.size} page(s) are saved."
+                    else "Capture cancelled.")
+            }
+            return
+        }
+        if (requestCode == REQ_GALLERY) {
+            if (resultCode == RESULT_OK) {
+                val uris = mutableListOf<Uri>()
+                data?.clipData?.let { cd ->
+                    for (i in 0 until cd.itemCount) cd.getItemAt(i).uri?.let { uris.add(it) }
+                }
+                if (uris.isEmpty()) data?.data?.let { uris.add(it) }
+                if (uris.isEmpty()) {
+                    showBanner("No photo was picked.", true); return
+                }
+                galleryQueue = uris.take(20).toMutableList()
+                beginNextGallery()
             }
             return
         }
@@ -2468,6 +2565,303 @@ class MainActivity : Activity() {
             }
         }
     }
+    // ---------- Camera scan (v0.4.0, built-in only) ----------
+    // Capture delegates to the phone camera app (no CAMERA permission);
+    // edge detection, corners, perspective and filters are our own
+    // pure-Kotlin processing (DocProcess). Pages land in the same
+    // session as printer scans, so editor/export/history are shared.
+    private fun launchCamera() {
+        if (busy) return
+        try {
+            CameraScan.cleanupCaptures(this, pendingFile)
+            val file = File(CameraScan.captureDir(this),
+                "capture_${System.currentTimeMillis()}.jpg")
+            file.createNewFile()  // provider query() must find it
+            pendingFile = file; pendingSource = "Camera"
+            val uri = Uri.parse(
+                "content://com.bishalaryal.xscanner.share/${file.name}")
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                clipData = ClipData.newRawUri("capture", uri)
+            }
+            startActivityForResult(intent, REQ_CAMERA)
+        } catch (e: Exception) {
+            pendingFile = null
+            showBanner("No camera app found on this phone. " +
+                "You can still import photos from the gallery.", true)
+        }
+    }
+    private fun launchGallery() {
+        if (busy) return
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= 30) {
+                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
+                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 20)
+                }
+            } else Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "image/*"; addCategory(Intent.CATEGORY_OPENABLE)
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            startActivityForResult(intent, REQ_GALLERY)
+        } catch (e: Exception) {
+            // Older phones without the system Photo Picker: document picker.
+            try {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    type = "image/*"; addCategory(Intent.CATEGORY_OPENABLE)
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }, REQ_GALLERY)
+            } catch (e2: Exception) {
+                showBanner("No photo picker available: ${e2.message}", true)
+            }
+        }
+    }
+    private fun discardPending() {
+        pendingFile?.delete(); pendingFile = null
+        pendingPreview?.let { if (!it.isRecycled) it.recycle() }
+        pendingPreview = null
+    }
+    /** Decode preview + detect corners off-thread, then show corners. */
+    private fun beginPending(file: File, source: String) {
+        pendingFile = file; pendingSource = source
+        busy = true; busyText = "Finding page edges…"; render()
+        io.execute {
+            val preview = CameraScan.decodeOriented(this, file, null, 1400)
+            val detected = preview?.let { CameraScan.detectCorners(it) }
+            runOnUiThread {
+                busy = false
+                if (preview == null) {
+                    discardPending()
+                    showBanner("That image could not be read. It may be " +
+                        "corrupt or too large — try another photo.", true)
+                    return@runOnUiThread
+                }
+                pendingPreview?.let { if (!it.isRecycled) it.recycle() }
+                pendingPreview = preview
+                pendingDetected = detected != null
+                pendingCorners = detected ?: DocProcess.defaultCorners()
+                camStage = 2; screen = Screen.EDIT; render()
+            }
+        }
+    }
+    private fun beginNextGallery() {
+        val uri = galleryQueue.firstOrNull() ?: run {
+            camStage = 0; screen = Screen.EDIT; render(); return }
+        galleryQueue.removeAt(0)
+        busy = true; busyText = "Importing photo…"; render()
+        io.execute {
+            val file = CameraScan.copyToCapture(this, uri)
+            runOnUiThread {
+                busy = false
+                if (file == null) {
+                    if (galleryQueue.isNotEmpty()) beginNextGallery()
+                    else showBanner("That image could not be imported.", true)
+                } else beginPending(file, "Gallery")
+            }
+        }
+    }
+    /** Apply corners/filter/quality and append to the document. */
+    private fun finishPending(captureMore: Boolean) {
+        val file = pendingFile ?: run { camStage = 0; render(); return }
+        val corners = pendingCorners.copyOf()
+        val filter = camFilter; val quality = exportQuality
+        val size = camPageSize; val source = pendingSource
+        busy = true; busyText = "Processing page…"; render()
+        io.execute {
+            val page = CameraScan.processToPage(
+                this, file, corners, filter, quality, size, source)
+            runOnUiThread {
+                busy = false
+                if (page == null) {
+                    showBanner("This page could not be processed. " +
+                        "Try Retake, or a smaller quality setting.", true)
+                    camStage = 2; render(); return@runOnUiThread
+                }
+                pages.add(page); selected = pages.lastIndex
+                if (source == "Camera") camBatchAdded++
+                val (w300, h300) = DocProcess.pageSize300(size)
+                exportPageName = size; exportW300 = w300; exportH300 = h300
+                Store.saveSession(this, pages); saveSaved()
+                discardPending()
+                when {
+                    captureMore && source == "Camera" -> launchCamera()
+                    galleryQueue.isNotEmpty() -> beginNextGallery()
+                    else -> {
+                        camStage = 0; screen = Screen.EDIT
+                        showBanner("Page added (${pages.size} total). " +
+                            "Tap + to add more, or Export PDF.")
+                    }
+                }
+            }
+        }
+    }
+    private fun addPagesScreen(col: LinearLayout) {
+        col.addView(screenTitle("Add pages"))
+        col.addView(lede("Choose where the next pages come from. " +
+            "Everything goes into the same document."))
+        if (pages.isNotEmpty()) {
+            editGen++; val gen = editGen
+            val newBitmaps = mutableListOf<Bitmap>()
+            recycleLater(shownBitmaps.toList()); shownBitmaps = newBitmaps
+            val thumbs = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL }
+            pages.takeLast(4).forEachIndexed { i, p ->
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                    background = glassBg(CARD, 1f, 14, BORDER)
+                    setPadding(dp(6), dp(6), dp(6), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        dp(76), ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { rightMargin = dp(8) } }
+                cell.addView(ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = glassBg(Color.WHITE, 1f, 8, BORDER)
+                    layoutParams = LinearLayout.LayoutParams(dp(60), dp(80))
+                    loadPageBitmap(this, p, 160, gen, newBitmaps)
+                })
+                cell.addView(tv("Page ${pages.size - minOf(4, pages.size) + i + 1}",
+                    11.5f, MUTED))
+                thumbs.addView(cell)
+            }
+            thumbs.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                background = glassBg(BG, 1f, 14, BORDER)
+                layoutParams = LinearLayout.LayoutParams(
+                    dp(76), ViewGroup.LayoutParams.MATCH_PARENT)
+                minimumHeight = dp(104)
+                addView(tv("+", 26f, TEAL).apply { gravity = Gravity.CENTER })
+            })
+            col.addView(HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                setPadding(0, 0, dp(16), dp(4)); addView(thumbs) })
+        }
+        col.addView(eyebrow("Add from"))
+        col.addView(card().apply {
+            addView(sourceRow(R.drawable.ic_scanner, "Camera",
+                "Capture one or many pages", "›") {
+                camBatchAdded = 0; launchCamera() })
+            addView(divider())
+            addView(sourceRow(R.drawable.ic_scanner, "Printer scanner",
+                if (endpoint != null) "${choice.source} · ${choice.dpi} DPI · " +
+                    choice.pageName else "Set up a printer first", "›") {
+                camStage = 0; scanAnotherPage() })
+            addView(divider())
+            addView(sourceRow(R.drawable.ic_pages, "Gallery",
+                "Import existing photos", "›") { launchGallery() })
+        })
+        if (pages.isNotEmpty())
+            col.addView(bigBtn("Export PDF · ${pages.size} " +
+                "page${if (pages.size == 1) "" else "s"}") {
+                camStage = 0; screen = Screen.EDIT; exportPdf(share = false) })
+        col.addView(btn("Back to pages", false) {
+            camStage = 0; screen = Screen.EDIT; render() })
+    }
+    private fun cornersScreen(col: LinearLayout) {
+        col.addView(screenTitle("Adjust corners"))
+        col.addView(lede(if (pendingDetected)
+            "Edges found automatically. Drag any corner if it missed."
+            else "Edges not found clearly — drag the corners onto the page."))
+        val preview = pendingPreview
+        if (preview == null) {
+            col.addView(card().apply {
+                addView(tv("No photo to adjust", 15f, INK, true))
+                addView(btn("Back", false) { camStage = 1; render() })
+            }); return
+        }
+        val cornerView = CornerView(this, TEAL, pendingCorners) {
+            pendingCorners = it.copyOf() }.apply {
+            bitmap = preview
+            background = glassBg(Color.parseColor("#3A3A3C"), 1f, 14, BORDER)
+            contentDescription = "Photo with document corners. " +
+                "Drag the four corner dots onto the page corners."
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(460))
+        }
+        col.addView(cornerView)
+        col.addView(actionRow(
+            smallBtn(if (pendingSource == "Camera") "Retake" else "Skip image") {
+                val src = pendingSource; discardPending()
+                when {
+                    src == "Camera" -> launchCamera()
+                    galleryQueue.isNotEmpty() -> beginNextGallery()
+                    else -> { camStage = 1; render() }
+                }
+            },
+            btn("Use page") { camStage = 3; render() }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { topMargin = dp(10) } }
+        ))
+        col.addView(tv("Perspective is straightened automatically, so " +
+            "tilted paper becomes a flat page.", 12f, MUTED)
+            .apply { setPadding(dp(2), dp(10), dp(2), 0) })
+    }
+    private fun filterScreen(col: LinearLayout) {
+        recycleLater(shownBitmaps.toList()); shownBitmaps = mutableListOf()
+        col.addView(screenTitle("Filter & quality"))
+        col.addView(lede("Page ${pages.size + 1} captured. Clean it up, " +
+            "then keep going or finish."))
+        val preview = pendingPreview
+        val iv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            background = glassBg(CARD, 1f, 14, BORDER)
+            contentDescription = "Processed page preview with $camFilter filter"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(340))
+        }
+        col.addView(iv)
+        if (preview != null) {
+            val gen = ++editGen
+            val corners = pendingCorners.copyOf()
+            val filter = camFilter; val size = camPageSize
+            io.execute {
+                val bmp = CameraScan.previewProcessed(
+                    preview, corners, filter, size)
+                runOnUiThread {
+                    if (bmp == null) return@runOnUiThread
+                    if (gen != editGen || camStage != 3 || isFinishing) {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    } else { shownBitmaps.add(bmp); iv.setImageBitmap(bmp) }
+                }
+            }
+        }
+        col.addView(eyebrow("Filter"))
+        col.addView(chipRow(DocProcess.FILTERS, camFilter) {
+            camFilter = it; saveSaved(); render() })
+        col.addView(eyebrow("Quality"))
+        col.addView(chipRow(listOf("Small", "Balanced", "High"), exportQuality) {
+            exportQuality = it; saveSaved(); render() })
+        col.addView(bodyText("Quality sets the saved page resolution " +
+            "and PDF size. Balanced is right for most documents."))
+        col.addView(eyebrow("Page size"))
+        col.addView(chipRow(listOf("A4", "Letter", "ID card"), camPageSize) {
+            camPageSize = it; saveSaved(); render() })
+        val moreLabel = when {
+            pendingSource == "Camera" -> "+ Capture more"
+            galleryQueue.isNotEmpty() -> "Next image"
+            else -> "+ Capture more"
+        }
+        col.addView(actionRow(
+            smallBtn(moreLabel) {
+                if (pendingSource == "Camera" || galleryQueue.isNotEmpty())
+                    finishPending(captureMore = true)
+                else finishPending(captureMore = false)
+            },
+            btn("Done · ${pages.size + 1} " +
+                "page${if (pages.size + 1 == 1) "" else "s"}") {
+                finishPending(captureMore = false)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { topMargin = dp(10) } }
+        ))
+        col.addView(tv("Done goes to Pages — reorder, edit, then " +
+            "Export PDF with size estimate.", 12f, MUTED)
+            .apply { setPadding(dp(2), dp(10), dp(2), 0) })
+    }
+
     private fun editScreen(col: LinearLayout) {
         editGen++; val gen = editGen
         val newBitmaps = mutableListOf<Bitmap>()
@@ -2484,12 +2878,14 @@ class MainActivity : Activity() {
                     layoutParams = LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
                 texts.addView(tv("No pages yet", 15f, INK, true))
-                texts.addView(bodyText("Scan from a network scanner, or import an image " +
-                    "to test editing and export.").apply { setPadding(0, dp(2), 0, 0) })
+                texts.addView(bodyText("Scan from a printer, your phone camera, " +
+                    "or import photos from the gallery.")
+                    .apply { setPadding(0, dp(2), 0, 0) })
                 row.addView(texts); addView(row)
-                addView(bigBtn("+  Scan a page") { scanAnotherPage() })
-                addView(btn("Go to scanner", false) { screen = Screen.SCANNER; render() })
-                addView(btn("Import an image", false) { importImage() })
+                addView(bigBtn("+  Add pages") { camStage = 1; render() })
+                addView(btn("Scan with camera", false) {
+                    camBatchAdded = 0; launchCamera() })
+                addView(btn("Import from gallery", false) { launchGallery() })
             }); return
         }
         selected = selected.coerceIn(0, pages.lastIndex)
@@ -2548,11 +2944,11 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(76), ViewGroup.LayoutParams.MATCH_PARENT)
                 .apply { rightMargin = dp(8) }
             minimumHeight = dp(104)
-            contentDescription = "Scan new page and add to this document"
-            setOnClickListener { pressAnim(this); scanAnotherPage() }
+            contentDescription = "Add pages from camera, printer or gallery"
+            setOnClickListener { pressAnim(this); camStage = 1; render() }
             addView(tv("+", 26f, TEAL).apply { gravity = Gravity.CENTER })
-            addView(tv("Scan page", 12.5f, TEAL, true).apply { gravity = Gravity.CENTER })
-            addView(tv("${choice.source} \u00b7 ${choice.dpi} DPI", 10f, MUTED)
+            addView(tv("Add page", 12.5f, TEAL, true).apply { gravity = Gravity.CENTER })
+            addView(tv("Camera \u00b7 Printer", 10f, MUTED)
                 .apply { gravity = Gravity.CENTER })
         })
         col.addView(HorizontalScrollView(this).apply {
@@ -2626,7 +3022,7 @@ class MainActivity : Activity() {
                 }))
             addView(actionRow(
                 smallBtn("Rescan this page") { rescanPage() },
-                smallBtn("Import image") { importImage() }))
+                smallBtn("Import image") { launchGallery() }))
             addView(actionRow(
                 smallBtn("Reset crop") {
                     page.cropL = 0f; page.cropT = 0f; page.cropR = 0f; page.cropB = 0f; saveRender()
@@ -2659,7 +3055,8 @@ class MainActivity : Activity() {
         // Save / export: one place, PDF first.
         col.addView(card().apply {
             addView(cardTitle("Save / export ${pages.size} page(s)"))
-            addView(bodyText("Tap + above to scan more pages into this same document, " +
+            addView(bodyText("Tap + above to add camera, printer or gallery pages " +
+                "into this same document, " +
                 "then export one PDF with all pages.")
                 .apply { setPadding(0, dp(4), 0, 0) })
             if (exportName.isBlank()) exportName = "Xscanner_${Store.stamp()}"
@@ -2670,7 +3067,7 @@ class MainActivity : Activity() {
                 exportQuality = it; render() })
             addView(bodyText("Estimated PDF size: about " +
                 Store.humanSize(Store.estimateBytes(pages, exportQuality)) +
-                " \u00B7 page size ${choice.pageName}"))
+                " \u00B7 page size $exportPageName"))
             addView(bigBtn("Export PDF \u00B7 ${pages.size} page${if (pages.size == 1) "" else "s"}") { exportPdf(share = false) })
             addView(btn("Share PDF", false) { exportPdf(share = true) })
             addView(btn("Save PDF to a folder\u2026", false) { safSavePdf() })
@@ -2809,12 +3206,19 @@ class MainActivity : Activity() {
     private fun exportBase(): String =
         Store.safeFileName(exportName, "Xscanner_${Store.stamp()}")
             .removeSuffix(".pdf").removeSuffix(".PDF")
+    /** History source: printer name, Camera, Gallery, or mixed. */
+    private fun docSourceLabel(snapshot: List<PageItem>): String {
+        val kinds = snapshot.map {
+            when (it.source) { "Camera" -> "Camera"; "Gallery" -> "Gallery"
+                else -> endpoint?.name ?: "Printer" } }.distinct()
+        return if (kinds.size == 1) kinds[0] else kinds.joinToString(" + ")
+    }
     private fun buildPdf(snapshot: List<PageItem>): File {
         val name = exportBase() + ".pdf"
         val file = Store.exportPdf(this, snapshot, name, exportQuality,
-            choice.width300, choice.height300)
+            exportW300, exportH300)
         Store.addHistory(this, Store.HistoryEntry(System.currentTimeMillis(),
-            endpoint?.name ?: "Imported", snapshot.size, "PDF", file.absolutePath,
+            docSourceLabel(snapshot), snapshot.size, "PDF", file.absolutePath,
             exportBase()))
         return file
     }
@@ -2922,7 +3326,7 @@ class MainActivity : Activity() {
                 val files = Store.exportImages(this, snapshot, exportBase(), png, exportQuality)
                 files.forEach { Store.saveToDownloads(this, it, if (png) "image/png" else "image/jpeg") }
                 Store.addHistory(this, Store.HistoryEntry(System.currentTimeMillis(),
-                    endpoint?.name ?: "Imported", snapshot.size,
+                    docSourceLabel(snapshot), snapshot.size,
                     if (png) "PNG" else "JPEG", files.firstOrNull()?.absolutePath ?: "",
                     exportBase()))
                 runOnUiThread { busy = false; showBanner("${files.size} image(s) saved to Downloads/Xscanner") }
@@ -3181,6 +3585,13 @@ class MainActivity : Activity() {
             "CONNECTION LOST / TIMEOUT\n" +
             "The IP may have changed after a router restart. Search " +
             "Wi-Fi again — saved scanners are re-matched by name.\n\n" +
+            "CAMERA SCAN\n" +
+            "Home > Scan with camera, or Pages > + > Camera. Hold the " +
+            "phone flat over the page in good light, fill the frame, " +
+            "then drag the blue corners if the edges were missed. " +
+            "Enhanced filter cleans most pages; B&W is smallest for " +
+            "text. No camera permission is needed \u2014 your camera app " +
+            "takes the photo and Xscanner processes it on the phone.\n\n" +
             "STILL STUCK?\n" +
             "Settings > Scanner diagnostic: copy or share the log. " +
             "It may contain your scanner IP and serial number."
