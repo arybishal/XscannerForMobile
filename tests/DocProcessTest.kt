@@ -153,6 +153,178 @@ object DocProcessTest {
         check("pdf import cap", DocProcess.pdfImportCount(120) == 50 &&
             DocProcess.pdfImportCount(3) == 3 && DocProcess.pdfImportCount(0) == 0)
 
+
+        // 10. v0.6.0: eleven filters, each produces a sane page.
+        check("eleven filters", DocProcess.FILTERS.size == 11 &&
+            DocProcess.FILTERS.toSet().size == 11, "${DocProcess.FILTERS}")
+        // Shadowed page: left half in shade, text lines both sides.
+        val fw = 240; val fh = 180
+        val shaded = IntArray(fw * fh) { i ->
+            val x = i % fw; val y = i / fw
+            val bg = if (x < fw / 2) 150 else 238
+            val text = (y / 12) % 2 == 0 && x in 16..fw - 16
+            if (text) argb(40, 40, 40) else argb(bg, bg - 4, bg - 12)
+        }
+        for (f in DocProcess.FILTERS) {
+            val outF = DocProcess.applyFilter(shaded, fw, fh, f)
+            check("filter $f size+alpha", outF.size == fw * fh &&
+                outF.all { (it ushr 24) == 0xFF })
+        }
+        fun lumAt(px: IntArray, x: Int, y: Int) =
+            DocProcess.luminance(px[y * fw + x])
+        val magic = DocProcess.applyFilter(shaded, fw, fh, "Magic")
+        check("magic lifts shadow side", lumAt(magic, 30, 18) > lumAt(shaded, 30, 18) + 30,
+            "magic=${lumAt(magic, 30, 18)} orig=${lumAt(shaded, 30, 18)}")
+        check("magic keeps ink dark", lumAt(magic, 60, 6) < 110,
+            "ink=${lumAt(magic, 60, 6)}")
+        val magicPro = DocProcess.applyFilter(shaded, fw, fh, "Magic Pro")
+        check("magic pro lifts shadow side",
+            lumAt(magicPro, 30, 18) > lumAt(shaded, 30, 18) + 30)
+        val noShadow = DocProcess.applyFilter(shaded, fw, fh, "No Shadow")
+        check("no shadow evens sides",
+            kotlin.math.abs(lumAt(noShadow, 30, 18) - lumAt(noShadow, fw - 30, 18)) <
+                kotlin.math.abs(lumAt(shaded, 30, 18) - lumAt(shaded, fw - 30, 18)),
+            "l=${lumAt(noShadow, 30, 18)} r=${lumAt(noShadow, fw - 30, 18)}")
+        val light = DocProcess.applyFilter(shaded, fw, fh, "Lighten")
+        check("lighten brightens", lumAt(light, 30, 18) > lumAt(shaded, 30, 18))
+        val sepia = DocProcess.applyFilter(shaded, fw, fh, "Sepia")
+        val sp = sepia[18 * fw + fw - 30]
+        check("sepia warm", ((sp shr 16) and 0xFF) > (sp and 0xFF), "$sp")
+        val inv = DocProcess.applyFilter(shaded, fw, fh, "Invert")
+        check("invert flips", lumAt(inv, fw - 30, 18) < 60 &&
+            lumAt(inv, 60, 6) > 180)
+        val bwPro = DocProcess.applyFilter(shaded, fw, fh, "B&W Pro")
+        check("bw pro only black/white",
+            bwPro.map { it and 0xFF }.toSet().all { it == 0 || it == 255 })
+        check("bw pro shadow text kept", lumAt(bwPro, 40, 6) == 0 &&
+            lumAt(bwPro, 40, 18) == 255,
+            "text=${lumAt(bwPro, 40, 6)} bg=${lumAt(bwPro, 40, 18)}")
+        // Speckle cleanup: lone black dot in white disappears in B&W Pro.
+        val speck = IntArray(120 * 90) { argb(245, 245, 245) }
+        speck[45 * 120 + 60] = argb(0, 0, 0)
+        val speckOut = DocProcess.applyFilter(speck, 120, 90, "B&W Pro")
+        check("bw pro removes speckle", (speckOut[45 * 120 + 60] and 0xFF) == 255)
+
+        // 11. Signature / watermark flatten: dims unchanged, ink lands.
+        val pagePx = IntArray(200 * 280) { argb(250, 250, 250) }
+        val sig = IntArray(100 * 40) { i ->
+            if ((i / 100) in 18..21) (0xFF shl 24) or 0x111113 else 0 }
+        val signed = DocProcess.composite(pagePx, 200, 280, sig, 100, 40,
+            80, 220, 100, 40)
+        check("sign flatten dims", signed.size == pagePx.size)
+        check("sign ink placed", DocProcess.luminance(signed[238 * 200 + 120]) < 60)
+        check("sign elsewhere clean", DocProcess.luminance(signed[20 * 200 + 20]) > 240)
+        val wm = DocProcess.composite(pagePx, 200, 280, sig, 100, 40,
+            50, 120, 100, 40, alpha = 0.25f)
+        val wmLum = DocProcess.luminance(wm[138 * 200 + 100])
+        check("watermark faint", wmLum in 150..245, "lum=$wmLum")
+        check("composite clips safely",
+            DocProcess.composite(pagePx, 200, 280, sig, 100, 40,
+                -50, -20, 100, 40).size == pagePx.size)
+
+        // 12. Long-image stitch layout.
+        val stitch = DocProcess.stitchLayout(
+            listOf(1000 to 1400, 1000 to 1400, 500 to 700), targetW = 1000)
+        check("stitch width", stitch.first == 1000)
+        check("stitch height", stitch.second == 1400 + 1400 + 1400 + 32,
+            "${stitch.second}")
+        check("stitch page heights", stitch.third == listOf(1400, 1400, 1400))
+        val tall = DocProcess.stitchLayout(
+            List(30) { 1000 to 1400 }, targetW = 1400)
+        check("stitch height capped", tall.second <= 20000 + 16 * 29,
+            "${tall.second} w=${tall.first}")
+        check("stitch empty", DocProcess.stitchLayout(emptyList()).second == 0)
+
+        // 13. Book split.
+        val spread = IntArray(400 * 300) { i ->
+            if (i % 400 < 200) argb(240, 240, 240) else argb(220, 220, 220) }
+        val (left, right) = DocProcess.splitBook(spread, 400, 300)
+        check("book halves", left.second in 190..199 && right.second in 190..199,
+            "l=${left.second} r=${right.second}")
+        check("book left content", DocProcess.luminance(left.first[150 * left.second + 50]) == 240)
+        check("book right content", DocProcess.luminance(right.first[150 * right.second + 50]) == 220)
+        check("book height kept", left.first.size == left.second * 300)
+
+        // 14. Folders / tags / sort / search logic.
+        val docs = listOf(
+            DocProcess.LibraryDoc("Invoice March", "Work", listOf("tax", "receipt"),
+                3000, 5000, 2),
+            DocProcess.LibraryDoc("Passport", "IDs", listOf("travel"),
+                1000, 9000, 1),
+            DocProcess.LibraryDoc("Notes", "", listOf("school", "tax"),
+                2000, 1000, 5),
+            DocProcess.LibraryDoc("Invoice April", "Work", emptyList(),
+                4000, 3000, 3))
+        check("library folder filter",
+            DocProcess.filterLibrary(docs, "", "Work", "", "Newest")
+                .map { it.name } == listOf("Invoice April", "Invoice March"))
+        check("library unfiled",
+            DocProcess.filterLibrary(docs, "", "Unfiled", "", "Newest")
+                .map { it.name } == listOf("Notes"))
+        check("library tag filter",
+            DocProcess.filterLibrary(docs, "", "", "tax", "Oldest")
+                .map { it.name } == listOf("Notes", "Invoice March"))
+        check("library search name+tag+folder",
+            DocProcess.filterLibrary(docs, "invoice", "", "", "Newest").size == 2 &&
+            DocProcess.filterLibrary(docs, "travel", "", "", "Newest").size == 1 &&
+            DocProcess.filterLibrary(docs, "ids", "", "", "Newest").size == 1 &&
+            DocProcess.filterLibrary(docs, "zzz", "", "", "Newest").isEmpty())
+        check("library sort name",
+            DocProcess.filterLibrary(docs, "", "", "", "Name A-Z").first().name == "Invoice April" &&
+            DocProcess.filterLibrary(docs, "", "", "", "Name Z-A").first().name == "Passport")
+        check("library sort size+pages",
+            DocProcess.filterLibrary(docs, "", "", "", "Largest").first().name == "Passport" &&
+            DocProcess.filterLibrary(docs, "", "", "", "Smallest").first().name == "Notes" &&
+            DocProcess.filterLibrary(docs, "", "", "", "Most pages").first().name == "Notes" &&
+            DocProcess.filterLibrary(docs, "", "", "", "Fewest pages").first().name == "Passport")
+        check("parse tags", DocProcess.parseTags(" work, Receipts ,work; tax ") ==
+            listOf("work", "Receipts", "tax"))
+        check("parse tags empty", DocProcess.parseTags("  , ").isEmpty())
+
+        // 15. Auto-capture stability movement.
+        val q1 = floatArrayOf(0.1f, 0.1f, 0.9f, 0.1f, 0.9f, 0.9f, 0.1f, 0.9f)
+        val q2 = floatArrayOf(0.105f, 0.1f, 0.9f, 0.105f, 0.895f, 0.9f, 0.1f, 0.895f)
+        val q3 = floatArrayOf(0.3f, 0.1f, 0.9f, 0.1f, 0.9f, 0.9f, 0.1f, 0.9f)
+        check("quad stable small movement", DocProcess.quadMovement(q1, q2) < 0.02f)
+        check("quad moved large", DocProcess.quadMovement(q1, q3) > 0.1f)
+        check("quad missing", DocProcess.quadMovement(null, q1) == 1f)
+
+        // 16. Word .docx: zip parts + XML validity.
+        val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1, 2, 3,
+            0xFF.toByte(), 0xD9.toByte())
+        val docx = Docx.build("Test <Doc> & Co", listOf(
+            Docx.PageImage(fakeJpeg, 1000, 1400),
+            Docx.PageImage(fakeJpeg, 1400, 1000)))
+        val zip = java.util.zip.ZipInputStream(docx.inputStream())
+        val parts = mutableMapOf<String, ByteArray>()
+        var entry = zip.nextEntry
+        while (entry != null) {
+            parts[entry.name] = zip.readBytes(); entry = zip.nextEntry
+        }
+        check("docx parts", parts.keys.containsAll(listOf(
+            "[Content_Types].xml", "_rels/.rels", "word/document.xml",
+            "word/_rels/document.xml.rels", "word/media/page1.jpeg",
+            "word/media/page2.jpeg")), "${parts.keys}")
+        val docXml = String(parts["word/document.xml"]!!, Charsets.UTF_8)
+        check("docx title escaped", docXml.contains("Test &lt;Doc&gt; &amp; Co"))
+        check("docx honest label", docXml.contains("no OCR text"))
+        check("docx two images referenced",
+            docXml.split("rIdImg").size - 1 == 2)
+        // Well-formed XML for every part.
+        val factory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+            .apply { isNamespaceAware = true }
+        var xmlOk = true
+        for ((name, bytes) in parts) {
+            if (!name.endsWith(".xml") && !name.endsWith(".rels")) continue
+            try {
+                factory.newDocumentBuilder().parse(bytes.inputStream())
+            } catch (e: Exception) { xmlOk = false; println("XML bad $name: $e") }
+        }
+        check("docx xml well-formed", xmlOk)
+        check("docx image emu fits",
+            Docx.imageEmu(4000, 1000).first <= 6_750_000L &&
+            Docx.imageEmu(1000, 4000).second <= 9_930_000L)
+
         println("DocProcess tests: $passed passed, $failed failed")
         if (failed > 0) kotlin.system.exitProcess(1)
     }

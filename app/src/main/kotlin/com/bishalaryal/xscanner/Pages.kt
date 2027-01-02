@@ -13,6 +13,7 @@ import android.provider.MediaStore
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -370,13 +371,16 @@ object Store {
 
     // ---- history ----
     data class HistoryEntry(val time: Long, val scanner: String, val pages: Int,
-                            val format: String, val file: String, val name: String = "")
+                            val format: String, val file: String, val name: String = "",
+                            val folder: String = "", val tags: List<String> = emptyList())
     fun saveHistory(ctx: Context, list: List<HistoryEntry>) {
         val arr = JSONArray()
         list.take(100).forEach {
             arr.put(JSONObject().apply {
                 put("time", it.time); put("scanner", it.scanner); put("pages", it.pages)
                 put("format", it.format); put("file", it.file); put("name", it.name)
+                put("folder", it.folder)
+                put("tags", JSONArray(it.tags))
             })
         }
         atomicWrite(File(ctx.filesDir, "history.json"), arr.toString())
@@ -418,9 +422,15 @@ object Store {
             val arr = JSONArray(f.readText()); val out = mutableListOf<HistoryEntry>()
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                // Old entries have no folder/tags keys: opt* defaults
+                // migrate them safely to Unfiled with no tags.
+                val tagArr = o.optJSONArray("tags")
+                val tags = if (tagArr == null) emptyList() else
+                    (0 until tagArr.length()).map { tagArr.optString(it) }
+                        .filter { it.isNotBlank() }
                 out.add(HistoryEntry(o.optLong("time"), o.optString("scanner"),
                     o.optInt("pages"), o.optString("format"), o.optString("file"),
-                    o.optString("name")))
+                    o.optString("name"), o.optString("folder"), tags))
             }
             out
         } catch (_: Exception) { emptyList() }
@@ -432,6 +442,175 @@ object Store {
         }
         File(ctx.filesDir, "history.json").delete()
     }
+
+    /** Replace one history entry (folder/tags/rename) in place. */
+    fun updateHistory(ctx: Context, entry: HistoryEntry,
+                      transform: (HistoryEntry) -> HistoryEntry) {
+        saveHistory(ctx, loadHistory(ctx).map {
+            if (it.time == entry.time && it.file == entry.file)
+                transform(it) else it })
+    }
+
+    // ---- folders (v0.6.0) ----
+    fun loadFolders(ctx: Context): List<String> {
+        val f = File(ctx.filesDir, "folders.json"); if (!f.exists()) return emptyList()
+        return try {
+            val arr = JSONArray(f.readText())
+            (0 until arr.length()).map { arr.optString(it) }
+                .filter { it.isNotBlank() }.distinctBy { it.lowercase() }
+        } catch (_: Exception) { emptyList() }
+    }
+    fun saveFolders(ctx: Context, folders: List<String>) {
+        atomicWrite(File(ctx.filesDir, "folders.json"),
+            JSONArray(folders.distinctBy { it.lowercase() }).toString())
+    }
+    fun createFolder(ctx: Context, name: String): Boolean {
+        val clean = name.trim().take(48)
+        if (clean.isBlank() || clean.equals("Unfiled", true)) return false
+        val folders = loadFolders(ctx)
+        if (folders.any { it.equals(clean, true) }) return false
+        saveFolders(ctx, folders + clean); return true
+    }
+    fun renameFolder(ctx: Context, old: String, new: String): Boolean {
+        val clean = new.trim().take(48)
+        if (clean.isBlank() || clean.equals("Unfiled", true)) return false
+        val folders = loadFolders(ctx)
+        if (folders.any { it.equals(clean, true) && !it.equals(old, true) })
+            return false
+        saveFolders(ctx, folders.map { if (it.equals(old, true)) clean else it })
+        saveHistory(ctx, loadHistory(ctx).map {
+            if (it.folder.equals(old, true)) it.copy(folder = clean) else it })
+        return true
+    }
+    /** Delete a folder; its documents become Unfiled, never deleted. */
+    fun deleteFolder(ctx: Context, name: String) {
+        saveFolders(ctx, loadFolders(ctx).filterNot { it.equals(name, true) })
+        saveHistory(ctx, loadHistory(ctx).map {
+            if (it.folder.equals(name, true)) it.copy(folder = "") else it })
+    }
+    fun allTags(ctx: Context): List<String> =
+        loadHistory(ctx).flatMap { it.tags }
+            .distinctBy { it.lowercase() }.sortedBy { it.lowercase() }
+
+    // ---- saved signature (v0.6.0, app-private) ----
+    fun saveSignature(ctx: Context, bmp: Bitmap) {
+        val f = File(ctx.filesDir, "signature.png")
+        val tmp = File(ctx.filesDir, "signature.png.tmp")
+        FileOutputStream(tmp).use {
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, it); it.fd.sync() }
+        if (!tmp.renameTo(f)) { tmp.copyTo(f, true); tmp.delete() }
+    }
+    fun loadSignature(ctx: Context): Bitmap? {
+        val f = File(ctx.filesDir, "signature.png"); if (!f.exists()) return null
+        return try { BitmapFactory.decodeFile(f.absolutePath) }
+            catch (_: Throwable) { null }
+    }
+    fun clearSignature(ctx: Context) {
+        File(ctx.filesDir, "signature.png").delete()
+    }
+
+    /** Replace a page's image with a flattened bitmap (annotate/filter/
+     *  watermark). Returns a fresh PageItem with edits reset; the old
+     *  file is removed only when no other page still references it. */
+    fun replacePageBitmap(ctx: Context, pages: List<PageItem>, index: Int,
+                          bmp: Bitmap, quality: String): PageItem {
+        val old = pages[index]
+        val fresh = addBitmapPage(ctx, bmp, quality, old.source)
+        val kept = fresh.copy(id = old.id)
+        if (pages.none { it !== old && it.file == old.file })
+            File(old.file).delete()
+        return kept
+    }
+
+    // ---- v0.6.0 exports: long image, gallery, Word ----
+    /** One tall image with every page stacked vertically. */
+    fun exportLongImage(ctx: Context, pages: List<PageItem>, base: String,
+                        png: Boolean, quality: String = "Balanced"): File {
+        val bitmaps = pages.mapNotNull { renderPage(it, qualityMaxDim(quality)) }
+        require(bitmaps.isNotEmpty()) { "No pages could be rendered" }
+        try {
+            val sizes = bitmaps.map { it.width to it.height }
+            val (w, h, heights) = DocProcess.stitchLayout(sizes,
+                targetW = min(1600, sizes.maxOf { it.first }))
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(out); canvas.drawColor(Color.WHITE)
+                var y = 0
+                bitmaps.forEachIndexed { i, bmp ->
+                    canvas.drawBitmap(bmp, null,
+                        RectF(0f, y.toFloat(), w.toFloat(),
+                            (y + heights[i]).toFloat()),
+                        Paint(Paint.FILTER_BITMAP_FLAG))
+                    y += heights[i] + 16
+                }
+                val file = File(exportDir(ctx),
+                    base + "_long." + if (png) "png" else "jpg")
+                FileOutputStream(file).use {
+                    out.compress(if (png) Bitmap.CompressFormat.PNG
+                        else Bitmap.CompressFormat.JPEG, qualityJpeg(quality), it) }
+                return file
+            } finally { out.recycle() }
+        } finally { bitmaps.forEach { if (!it.isRecycled) it.recycle() } }
+    }
+
+    /** Save image files into the gallery (Pictures/Xscanner) via
+     *  MediaStore — no storage permission on Android 10+. Older
+     *  versions fall back to the app Downloads folder. Returns count. */
+    fun saveImagesToGallery(ctx: Context, files: List<File>,
+                            png: Boolean): Int {
+        var saved = 0
+        files.forEach { f ->
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.DISPLAY_NAME, f.name)
+                    put(MediaStore.Images.MIME_TYPE,
+                        if (png) "image/png" else "image/jpeg")
+                    put(MediaStore.Images.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + "/Xscanner")
+                    put(MediaStore.Images.IS_PENDING, 1)
+                }
+                val uri = ctx.contentResolver.insert(
+                    MediaStore.Images.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    try {
+                        ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                            f.inputStream().use { it.copyTo(out) } }
+                        values.clear()
+                        values.put(MediaStore.Images.IS_PENDING, 0)
+                        ctx.contentResolver.update(uri, values, null, null)
+                        saved++
+                    } catch (_: Throwable) {
+                        try { ctx.contentResolver.delete(uri, null, null) }
+                        catch (_: Throwable) {}
+                    }
+                }
+            } else {
+                try { saveToDownloads(ctx, f,
+                    if (png) "image/png" else "image/jpeg"); saved++ }
+                catch (_: Throwable) {}
+            }
+        }
+        return saved
+    }
+
+    /** Image-based Word .docx (our own OOXML writer, no OCR text). */
+    fun exportDocx(ctx: Context, pages: List<PageItem>, base: String,
+                   quality: String = "Balanced"): File {
+        val images = mutableListOf<Docx.PageImage>()
+        pages.forEach { p ->
+            val bmp = renderPage(p, qualityMaxDim(quality)) ?: return@forEach
+            try {
+                val bos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, qualityJpeg(quality), bos)
+                images.add(Docx.PageImage(bos.toByteArray(), bmp.width, bmp.height))
+            } finally { bmp.recycle() }
+        }
+        require(images.isNotEmpty()) { "No pages could be rendered" }
+        val file = File(exportDir(ctx), base + ".docx")
+        file.writeBytes(Docx.build(base, images))
+        return file
+    }
+
     /** Safe editable filename: strip path/illegal chars, keep it short. */
     fun safeFileName(raw: String, fallback: String): String {
         val clean = raw.trim().replace(Regex("[\\/:*?\"<>|]"), "_")

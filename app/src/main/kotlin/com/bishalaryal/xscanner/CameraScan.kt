@@ -184,6 +184,49 @@ object CameraScan {
         } catch (_: Throwable) { null } finally { fb.recycle(); bb.recycle() }
     }
 
+
+    /** Warp+filter an in-memory bitmap into a session page. */
+    fun bitmapToPage(ctx: Context, bmp: Bitmap, corners: FloatArray,
+                     filter: String, quality: String, pageSize: String,
+                     source: String): PageItem? = try {
+        val (ow, oh) = DocProcess.outputDims(corners, bmp.width, bmp.height,
+            pageSize, Store.qualityMaxDim(quality))
+        val warped = DocProcess.warp(pixelsOf(bmp), bmp.width, bmp.height,
+            corners, ow, oh)
+        val out = bitmapOf(DocProcess.applyFilter(warped, ow, oh, filter), ow, oh)
+        try { Store.addBitmapPage(ctx, out, quality, source) }
+        finally { out.recycle() }
+    } catch (_: Throwable) { null }
+
+    /**
+     * Book mode: one spread photo -> left and right pages. The centre
+     * gutter strip is trimmed, then each half goes through the normal
+     * edge-detect + corners + filter pipeline (auto corners; if a half
+     * has no clear edges the full half is used, never a dead end).
+     */
+    fun processBookToPages(ctx: Context, src: File, filter: String,
+                           quality: String, pageSize: String): List<PageItem> {
+        val bmp = decodeOriented(ctx, src, null, Store.qualityMaxDim(quality))
+            ?: return emptyList()
+        try {
+            val rects = DocProcess.bookRects(bmp.width, bmp.height)
+            val out = mutableListOf<PageItem>()
+            for (rect in rects) {
+                val half = Bitmap.createBitmap(bmp, rect[0], rect[1],
+                    rect[2] - rect[0], rect[3] - rect[1])
+                try {
+                    val corners = detectCorners(half)
+                        ?: floatArrayOf(0.01f, 0.01f, 0.99f, 0.01f,
+                            0.99f, 0.99f, 0.01f, 0.99f)
+                    bitmapToPage(ctx, half, corners, filter, quality,
+                        pageSize, "Camera")?.let { out.add(it) }
+                } finally { if (half !== bmp) half.recycle() }
+            }
+            return out
+        } catch (_: Throwable) { return emptyList() }
+        finally { bmp.recycle() }
+    }
+
     fun processToPage(ctx: Context, src: File, corners: FloatArray,
                       filter: String, quality: String, pageSize: String,
                       source: String): PageItem? {

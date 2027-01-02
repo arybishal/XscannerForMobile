@@ -324,17 +324,130 @@ object DocProcess {
         return (0xFF shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
     }
 
-    // ---------- filters ----------
-    val FILTERS = listOf("Original", "Enhanced", "Grayscale", "B&W")
-    fun applyFilter(pixels: IntArray, w: Int, h: Int, filter: String): IntArray =
-        when (filter) {
+    // ---------- filters (v0.6.0: eleven, our own implementations) ----------
+    val FILTERS = listOf("Original", "Enhanced", "Magic", "Magic Pro",
+        "No Shadow", "Lighten", "Grayscale", "B&W", "B&W Pro", "Sepia", "Invert")
+    fun applyFilter(pixels: IntArray, w: Int, h: Int, filter: String): IntArray {
+        if (pixels.isEmpty() || w <= 0 || h <= 0) return pixels
+        return when (filter) {
             "Grayscale" -> IntArray(pixels.size) {
                 val g = luminance(pixels[it])
                 (0xFF shl 24) or (g shl 16) or (g shl 8) or g }
             "B&W" -> adaptiveBw(pixels, w, h)
+            "B&W Pro" -> bwPro(pixels, w, h)
             "Enhanced" -> enhanced(pixels)
+            "Magic" -> magic(pixels, w, h, pro = false)
+            "Magic Pro" -> magic(pixels, w, h, pro = true)
+            "No Shadow" -> flattenLight(pixels, w, h, 0.85f, 248f)
+            "Lighten" -> lighten(pixels)
+            "Sepia" -> sepia(pixels)
+            "Invert" -> IntArray(pixels.size) {
+                val px = pixels[it]
+                (0xFF shl 24) or ((255 - ((px shr 16) and 0xFF)) shl 16) or
+                    ((255 - ((px shr 8) and 0xFF)) shl 8) or (255 - (px and 0xFF)) }
             else -> pixels
         }
+    }
+
+    private fun pack(r: Float, g: Float, b: Float): Int =
+        (0xFF shl 24) or (r.toInt().coerceIn(0, 255) shl 16) or
+            (g.toInt().coerceIn(0, 255) shl 8) or b.toInt().coerceIn(0, 255)
+
+    /**
+     * Illumination flattening: estimate the slow background light with a
+     * large-radius blur of luminance, then scale every channel by
+     * target/background. Shadows and vignetting lift toward white while
+     * ink (much darker than its local background) stays dark. One gray
+     * array + one blurred array + output: bounded, O(n) sliding blur.
+     */
+    fun flattenLight(pixels: IntArray, w: Int, h: Int,
+                     strength: Float, target: Float): IntArray {
+        val radius = (max(w, h) / 24).coerceIn(8, 80)
+        val bg = boxBlur(toGray(pixels), w, h, radius)
+        val out = IntArray(pixels.size)
+        for (i in pixels.indices) {
+            val local = max(bg[i], 24).toFloat()
+            val gain = 1f + (target / local - 1f) * strength
+            val px = pixels[i]
+            out[i] = pack(((px shr 16) and 0xFF) * gain,
+                ((px shr 8) and 0xFF) * gain, (px and 0xFF) * gain)
+        }
+        return out
+    }
+
+    /** Magic: flatten light, stretch contrast, mild saturation.
+     *  Magic Pro adds a stronger flatten, more saturation and an
+     *  unsharp pass so text edges read crisper. */
+    fun magic(pixels: IntArray, w: Int, h: Int, pro: Boolean): IntArray {
+        var img = flattenLight(pixels, w, h, if (pro) 0.95f else 0.8f, 252f)
+        img = enhanced(img)
+        val sat = if (pro) 1.28f else 1.12f
+        for (i in img.indices) {
+            val px = img[i]
+            val r = ((px shr 16) and 0xFF).toFloat()
+            val g = ((px shr 8) and 0xFF).toFloat()
+            val b = (px and 0xFF).toFloat()
+            val lum = 0.299f * r + 0.587f * g + 0.114f * b
+            img[i] = pack(lum + (r - lum) * sat, lum + (g - lum) * sat,
+                lum + (b - lum) * sat)
+        }
+        if (pro) img = unsharp(img, w, h, 0.7f)
+        return img
+    }
+
+    /** Unsharp mask on luminance detail, added back to every channel. */
+    fun unsharp(pixels: IntArray, w: Int, h: Int, amount: Float): IntArray {
+        val blur = boxBlur(toGray(pixels), w, h, 2)
+        val out = IntArray(pixels.size)
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val detail = (luminance(px) - blur[i]) * amount
+            out[i] = pack(((px shr 16) and 0xFF) + detail,
+                ((px shr 8) and 0xFF) + detail, (px and 0xFF) + detail)
+        }
+        return out
+    }
+
+    /** Gentle gamma lift: shadows open up, highlights barely move. */
+    fun lighten(pixels: IntArray): IntArray {
+        val lut = IntArray(256) {
+            (255.0 * Math.pow(it / 255.0, 0.62)).toInt().coerceIn(0, 255) }
+        return IntArray(pixels.size) {
+            val px = pixels[it]
+            (0xFF shl 24) or (lut[(px shr 16) and 0xFF] shl 16) or
+                (lut[(px shr 8) and 0xFF] shl 8) or lut[px and 0xFF] }
+    }
+
+    fun sepia(pixels: IntArray): IntArray = IntArray(pixels.size) {
+        val px = pixels[it]
+        val r = ((px shr 16) and 0xFF).toFloat()
+        val g = ((px shr 8) and 0xFF).toFloat()
+        val b = (px and 0xFF).toFloat()
+        pack(0.393f * r + 0.769f * g + 0.189f * b,
+            0.349f * r + 0.686f * g + 0.168f * b,
+            0.272f * r + 0.534f * g + 0.131f * b) }
+
+    /** B&W Pro: tighter adaptive window, then isolated-speckle cleanup
+     *  (a lone black pixel in white, or lone white hole in black, flips). */
+    fun bwPro(pixels: IntArray, w: Int, h: Int): IntArray {
+        val bw = adaptiveBw(pixels, w, h, winDiv = 28, offset = 9)
+        if (w < 3 || h < 3) return bw
+        val src = bw.copyOf()
+        fun black(i: Int) = (src[i] and 0xFF) == 0
+        for (y in 1 until h - 1) for (x in 1 until w - 1) {
+            val i = y * w + x
+            var neighbours = 0
+            for (dy in -1..1) for (dx in -1..1) {
+                if (dx == 0 && dy == 0) continue
+                if (black(i + dy * w + dx)) neighbours++
+            }
+            if (black(i) && neighbours == 0)
+                bw[i] = (0xFF shl 24) or 0xFFFFFF
+            else if (!black(i) && neighbours == 8)
+                bw[i] = (0xFF shl 24)
+        }
+        return bw
+    }
 
     /** Contrast stretch (2%/98% percentile) + mild saturation + white lift. */
     fun enhanced(pixels: IntArray): IntArray {
@@ -362,7 +475,8 @@ object DocProcess {
     }
 
     /** Adaptive threshold via integral image — clean B&W under shadows. */
-    fun adaptiveBw(pixels: IntArray, w: Int, h: Int): IntArray {
+    fun adaptiveBw(pixels: IntArray, w: Int, h: Int,
+                   winDiv: Int = 16, offset: Int = 12): IntArray {
         val gray = toGray(pixels)
         val integral = LongArray((w + 1) * (h + 1))
         for (y in 0 until h) {
@@ -373,8 +487,8 @@ object DocProcess {
                     integral[y * (w + 1) + x + 1] + rowSum
             }
         }
-        val win = (max(w, h) / 16).coerceIn(15, 201) or 1
-        val half = win / 2; val offset = 12
+        val win = (max(w, h) / winDiv.coerceAtLeast(4)).coerceIn(15, 201) or 1
+        val half = win / 2
         val out = IntArray(pixels.size)
         for (y in 0 until h) {
             val y0 = max(0, y - half); val y1 = min(h, y + half + 1)
@@ -463,5 +577,134 @@ object DocProcess {
         7 -> 270 to true      // TRANSVERSE
         8 -> 270 to false     // ROTATE_270
         else -> 0 to false
+    }
+
+    // ---------- v0.6.0 pure helpers: stitch, book, overlay, library ----------
+    /** Long-image layout: every page scaled to [targetW], stacked with
+     *  [gap] px between; total height capped by shrinking the width.
+     *  Returns (width, height, scaled page heights). */
+    fun stitchLayout(sizes: List<Pair<Int, Int>>, targetW: Int = 1400,
+                     gap: Int = 16, maxH: Int = 20000): Triple<Int, Int, List<Int>> {
+        if (sizes.isEmpty()) return Triple(0, 0, emptyList())
+        var w = targetW.coerceIn(200, 2400)
+        fun heights(width: Int) = sizes.map {
+            max(1, (it.second.toFloat() * width / max(1, it.first)).toInt()) }
+        var hs = heights(w)
+        var total = hs.sum() + gap * (sizes.size - 1)
+        if (total > maxH) {
+            w = max(200, (w.toFloat() * maxH / total).toInt())
+            hs = heights(w); total = hs.sum() + gap * (sizes.size - 1)
+        }
+        return Triple(w, total, hs)
+    }
+
+    /** Book spread split rects [l,t,r,b] in pixels: left page, right
+     *  page, trimming a small centre gutter shadow strip. */
+    fun bookRects(w: Int, h: Int): List<IntArray> {
+        val gutter = max(1, w / 100)
+        val mid = w / 2
+        return listOf(
+            intArrayOf(0, 0, max(1, mid - gutter), h),
+            intArrayOf(min(w - 1, mid + gutter), 0, w, h))
+    }
+    /** Split spread pixels into (left, lw, right, rw); height unchanged. */
+    fun splitBook(pixels: IntArray, w: Int, h: Int):
+            Pair<Pair<IntArray, Int>, Pair<IntArray, Int>> {
+        val (l, r) = bookRects(w, h)
+        fun crop(rect: IntArray): Pair<IntArray, Int> {
+            val cw = rect[2] - rect[0]
+            val out = IntArray(cw * h)
+            for (y in 0 until h)
+                System.arraycopy(pixels, y * w + rect[0], out, y * cw, cw)
+            return out to cw
+        }
+        return crop(l) to crop(r)
+    }
+
+    /** Largest corner movement between two normalized quads (auto-capture
+     *  stability); 1f when either quad is missing/invalid. */
+    fun quadMovement(a: FloatArray?, b: FloatArray?): Float {
+        if (a == null || b == null || a.size < 8 || b.size < 8) return 1f
+        var m = 0f
+        for (i in 0 until 4) {
+            val dx = a[i * 2] - b[i * 2]; val dy = a[i * 2 + 1] - b[i * 2 + 1]
+            m = max(m, sqrt(dx * dx + dy * dy))
+        }
+        return m
+    }
+
+    /**
+     * Alpha-composite [overlay] (ARGB, may be transparent) scaled into
+     * the rect (dx,dy,dw,dh) of [base]; [alpha] 0..1 extra opacity.
+     * Returns a new array the same size as base — signature/watermark
+     * flattening never changes page dimensions.
+     */
+    fun composite(base: IntArray, bw: Int, bh: Int,
+                  overlay: IntArray, ow: Int, oh: Int,
+                  dx: Int, dy: Int, dw: Int, dh: Int,
+                  alpha: Float = 1f): IntArray {
+        val out = base.copyOf()
+        if (ow <= 0 || oh <= 0 || dw <= 0 || dh <= 0) return out
+        val aMul = alpha.coerceIn(0f, 1f)
+        for (y in 0 until dh) {
+            val ty = dy + y; if (ty < 0 || ty >= bh) continue
+            val sy = (y.toLong() * oh / dh).toInt().coerceIn(0, oh - 1)
+            for (x in 0 until dw) {
+                val tx = dx + x; if (tx < 0 || tx >= bw) continue
+                val sx = (x.toLong() * ow / dw).toInt().coerceIn(0, ow - 1)
+                val src = overlay[sy * ow + sx]
+                val sa = ((src ushr 24) and 0xFF) / 255f * aMul
+                if (sa <= 0f) continue
+                val i = ty * bw + tx; val dst = out[i]
+                fun mix(shift: Int): Int {
+                    val s = (src shr shift) and 0xFF
+                    val d = (dst shr shift) and 0xFF
+                    return (s * sa + d * (1f - sa)).toInt().coerceIn(0, 255)
+                }
+                out[i] = (0xFF shl 24) or (mix(16) shl 16) or
+                    (mix(8) shl 8) or mix(0)
+            }
+        }
+        return out
+    }
+
+    // Library organisation (folders/tags/sort/search), pure + tested.
+    data class LibraryDoc(val name: String, val folder: String,
+                          val tags: List<String>, val time: Long,
+                          val size: Long, val pages: Int)
+    val SORTS = listOf("Newest", "Oldest", "Name A-Z", "Name Z-A",
+        "Largest", "Smallest", "Most pages", "Fewest pages")
+    /** folder "" = all, "Unfiled" = no folder; tag "" = all tags. */
+    fun filterLibrary(docs: List<LibraryDoc>, query: String,
+                      folder: String, tag: String, sort: String): List<LibraryDoc> {
+        val q = query.trim().lowercase()
+        val kept = docs.filter { d ->
+            (folder.isEmpty() || (folder == "Unfiled" && d.folder.isBlank()) ||
+                d.folder.equals(folder, true)) &&
+            (tag.isEmpty() || d.tags.any { it.equals(tag, true) }) &&
+            (q.isEmpty() || d.name.lowercase().contains(q) ||
+                d.folder.lowercase().contains(q) ||
+                d.tags.any { it.lowercase().contains(q) })
+        }
+        return when (sort) {
+            "Oldest" -> kept.sortedBy { it.time }
+            "Name A-Z" -> kept.sortedBy { it.name.lowercase() }
+            "Name Z-A" -> kept.sortedByDescending { it.name.lowercase() }
+            "Largest" -> kept.sortedByDescending { it.size }
+            "Smallest" -> kept.sortedBy { it.size }
+            "Most pages" -> kept.sortedByDescending { it.pages }
+            "Fewest pages" -> kept.sortedBy { it.pages }
+            else -> kept.sortedByDescending { it.time }
+        }
+    }
+    /** " work, Receipts ,work " -> ["work", "Receipts"] (max 12). */
+    fun parseTags(raw: String): List<String> {
+        val seen = mutableSetOf<String>(); val out = mutableListOf<String>()
+        raw.split(',', ';', '\n').forEach {
+            val t = it.trim().take(32)
+            if (t.isNotEmpty() && seen.add(t.lowercase()) && out.size < 12)
+                out.add(t)
+        }
+        return out
     }
 }
