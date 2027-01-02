@@ -6,3 +6,5 @@ build/
 *.jks
 local.properties
 .muse-github-snapshot-sync.json
+.gradle/
+app/build/
